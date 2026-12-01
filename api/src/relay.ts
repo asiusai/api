@@ -1,0 +1,270 @@
+import type { DurableObjectNamespace, DurableObjectState, WebSocket as Socket } from '@cloudflare/workers-types'
+import { Address, parseJSON } from '../../auth/helpers'
+import { verifyRelayChallenge } from '../../auth/relay-auth'
+import { deviceRegistered, REGISTRATION_REQUIRED } from '../../auth/registration'
+import type { RateLimiter } from './ip-limit.ts'
+
+declare const WebSocketPair: { new (): { 0: Socket; 1: Socket } }
+export type RelayEnv = { REGISTRY: DurableObjectNamespace; PEERS: DurableObjectNamespace; CONNECTION_LIMITER: RateLimiter; HANDOFF_LIMITER: RateLimiter }
+type Session = {
+  id: string
+  room: string
+  challenge: string
+  owner?: string
+  authenticated: boolean
+  admitted: boolean
+  expires: number
+  sequence: number
+  sent: number
+  pending: [number, number][]
+  window: number
+  messages: number
+  bytes: number
+  handoffUntil?: number
+}
+const MAX_MESSAGE = 256 * 1024
+const attachment = (ws: Socket) => ws.deserializeAttachment() as Session
+
+export const isRelayPath = (pathname: string) => pathname.startsWith('/v1/room/') || pathname.startsWith('/v1/handoff/')
+
+export async function relayRequest(request: Request, env: RelayEnv) {
+  const url = new URL(request.url)
+  const handoff = url.pathname.startsWith('/v1/handoff/')
+  const match = /^\/v1\/(?:room|handoff)\/([^/]+)\/([^/]+)$/.exec(url.pathname)
+  if (!match) return new Response('Not found', { status: 404 })
+  if (!Address.safeParse(match[1]).success || !Address.safeParse(match[2]).success) return new Response('Invalid identity', { status: 400 })
+  if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response('Expected WebSocket upgrade', { status: 426 })
+  try {
+    const ip = request.headers.get('CF-Connecting-IP')
+    if (!ip || !env.CONNECTION_LIMITER || !(await env.CONNECTION_LIMITER.limit({ key: ip })).success) return new Response('Too many connections', { status: 429, headers: { 'retry-after': '60' } })
+    if (handoff) {
+      if (!env.HANDOFF_LIMITER || !(await env.HANDOFF_LIMITER.limit({ key: ip })).success) return new Response('Too many pairing attempts', { status: 429 })
+    } else if (!(await deviceRegistered(env.REGISTRY, match[1]))) return new Response(REGISTRATION_REQUIRED, { status: 403 })
+  } catch {
+    return new Response('Device registration is unavailable', { status: 503 })
+  }
+  return env.PEERS.get(env.PEERS.idFromName(handoff ? `handoff:${match[1]}` : match[1])).fetch('https://room/connect', {
+    headers: { Upgrade: 'websocket', 'X-Room': match[1], 'X-Identity': match[2], ...(handoff ? { 'X-Handoff': '1' } : {}) },
+  })
+}
+
+// One object per owner. Keep the deployed class name; no stored data needs migration.
+// Attachments contain routing metadata only. Owners make every admission decision.
+export class Peer {
+  private authentication = new WeakSet<Socket>()
+  constructor(private ctx: DurableObjectState) {}
+  private sockets() {
+    return this.ctx.getWebSockets().filter((ws) => ws.readyState === 1)
+  }
+  private owner() {
+    return this.sockets().find((ws) => {
+      const s = attachment(ws)
+      return s.authenticated && s.admitted && s.id === s.room
+    })
+  }
+  private send(ws: Socket, message: object, data = false, source?: Socket) {
+    if (ws.readyState !== 1) return
+    const s = attachment(ws)
+    const text = JSON.stringify(data ? { ...message, delivery: s.sent + 1 } : message)
+    const bytes = new TextEncoder().encode(text).byteLength
+    if (data) {
+      if (s.pending.length >= 32 || s.pending.reduce((sum, entry) => sum + entry[1], 0) + bytes > 1024 * 1024) {
+        // An app must not disconnect the device by filling its receive queue.
+        this.remove(source ?? ws, 1013, 'Receiver is too slow')
+        return
+      }
+      s.pending.push([++s.sent, bytes])
+      ws.serializeAttachment(s)
+    }
+    try {
+      ws.send(text)
+    } catch {
+      this.remove(ws, 1011, 'Delivery failed')
+    }
+  }
+  private remove(ws: Socket, code: number, reason: string) {
+    const s = attachment(ws)
+    if (!s) return
+    const wasOwner = s.id === s.room && s.admitted
+    const notify = s.authenticated && s.owner
+    s.admitted = false
+    s.authenticated = false
+    ws.serializeAttachment(s)
+    try {
+      ws.close([1005, 1006, 1015].includes(code) ? 1000 : code, reason)
+    } catch {
+      /* Already closed. */
+    }
+    if (wasOwner) {
+      // An old owner's close callback cannot close a replacement owner's clients.
+      for (const client of this.sockets()) if (attachment(client).owner === s.challenge) this.remove(client, 1012, 'Owner disconnected')
+    } else if (notify) {
+      const owner = this.owner()
+      if (owner && attachment(owner).challenge === s.owner) this.send(owner, { type: 'leave', connection: s.challenge, from: s.id })
+    }
+  }
+  async fetch(request: Request) {
+    const room = request.headers.get('X-Room'),
+      id = request.headers.get('X-Identity')
+    if (new URL(request.url).pathname !== '/connect' || request.headers.get('Upgrade') !== 'websocket' || !room || !id) return new Response('Not found', { status: 404 })
+    const owner = this.owner()
+    const handoff = request.headers.get('X-Handoff') === '1'
+    if (owner && handoff !== !!attachment(owner).handoffUntil) return new Response('Wrong room type', { status: 400 })
+    if (owner && attachment(owner).handoffUntil && attachment(owner).handoffUntil! <= Date.now()) {
+      this.remove(owner, 1008, 'Pairing code expired')
+      return new Response('Pairing code expired', { status: 410 })
+    }
+    if (id !== room && !owner) return new Response('Device is offline', { status: 503 })
+    const sockets = this.sockets()
+    if (sockets.length >= (handoff ? 2 : 64) || sockets.filter((ws) => !attachment(ws).admitted).length >= (handoff ? 1 : 8)) return new Response('Room is busy', { status: 429 })
+    const pair = new WebSocketPair(),
+      challenge = crypto.randomUUID()
+    pair[1].serializeAttachment({
+      id,
+      room,
+      challenge,
+      owner: owner ? attachment(owner).challenge : undefined,
+      authenticated: false,
+      admitted: false,
+      expires: Date.now() + 15000,
+      sequence: 0,
+      sent: 0,
+      pending: [],
+      window: Date.now(),
+      messages: 0,
+      bytes: 0,
+      ...(handoff ? { handoffUntil: owner ? attachment(owner).handoffUntil : Date.now() + 300000 } : {}),
+    } satisfies Session)
+    this.ctx.acceptWebSocket(pair[1])
+    this.send(pair[1], { type: 'challenge', challenge })
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 15000)
+    return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit)
+  }
+  async webSocketMessage(ws: Socket, data: string | ArrayBuffer) {
+    if (ws.readyState !== 1) return
+    if (typeof data !== 'string' || data.length > MAX_MESSAGE || new TextEncoder().encode(data).byteLength > MAX_MESSAGE) return this.remove(ws, 1009, 'Message too large')
+    const json = parseJSON(data)
+    if (!json) return this.remove(ws, 1008, 'Invalid message')
+    const s = attachment(ws)
+    if (s.handoffUntil) {
+      if (Date.now() >= s.handoffUntil) return this.remove(ws, 1008, 'Pairing code expired')
+      if (new TextEncoder().encode(data).byteLength > 16 * 1024) return this.remove(ws, 1009, 'Pairing message too large')
+    }
+    if (!s.authenticated) {
+      if (this.authentication.has(ws)) return this.remove(ws, 1008, 'Authentication already pending')
+      this.authentication.add(ws)
+      try {
+        if (
+          Date.now() > s.expires ||
+          json.type !== 'authenticate' ||
+          typeof json.signature !== 'string' ||
+          typeof json.key !== 'string' ||
+          (json.admission !== undefined && (typeof json.admission !== 'string' || !/^[a-f0-9]{64}$/.test(json.admission))) ||
+          !(await verifyRelayChallenge(s.room, s.id, s.challenge, json.admission ?? '', json.signature, json.key))
+        )
+          return this.remove(ws, 1008, 'Authentication failed')
+        if (ws.readyState !== 1 || Date.now() > s.expires) return this.remove(ws, 1008, 'Authentication expired')
+        s.authenticated = true
+        if (s.id === s.room) {
+          const previous = this.owner()
+          if (previous) this.remove(previous, 1012, 'Owner replaced')
+          s.admitted = true
+          ws.serializeAttachment(s)
+          this.send(ws, { type: 'ready', session: s.challenge })
+        } else {
+          const owner = this.owner()
+          if (!owner || attachment(owner).challenge !== s.owner) return this.remove(ws, 1012, 'Owner disconnected')
+          ws.serializeAttachment(s)
+          this.send(owner, { type: 'join', connection: s.challenge, from: s.id, admission: json.admission ?? '' })
+        }
+      } finally {
+        this.authentication.delete(ws)
+      }
+      return
+    }
+    if (!s.admitted) return this.remove(ws, 1008, 'Admission required')
+    const owner = this.owner()
+    if (!owner || (s.id !== s.room && attachment(owner).challenge !== s.owner)) return this.remove(ws, 1012, 'Owner disconnected')
+    if (Date.now() - s.window >= 1000) {
+      s.window = Date.now()
+      s.messages = 0
+      s.bytes = 0
+    }
+    s.messages++
+    s.bytes += new TextEncoder().encode(data).byteLength
+    if (s.messages > (s.handoffUntil ? 16 : ws === owner ? 2048 : 256) || s.bytes > (s.handoffUntil ? 64 * 1024 : (ws === owner ? 8 : 2) * 1024 * 1024)) return this.remove(ws, 1013, 'Rate limit')
+    if (json.type === 'ack') {
+      if (!Number.isSafeInteger(json.delivery) || json.delivery < 1 || json.delivery > s.sent) return this.remove(ws, 1008, 'Invalid acknowledgement')
+      s.pending = s.pending.filter(([n]) => n > json.delivery)
+      ws.serializeAttachment(s)
+      return
+    }
+    if (!Number.isSafeInteger(json.sequence) || json.sequence <= s.sequence) return this.remove(ws, 1008, 'Invalid sequence')
+    s.sequence = json.sequence
+    ws.serializeAttachment(s)
+    if (ws === owner && (json.type === 'admit' || json.type === 'remove')) {
+      const client = this.sockets().find((candidate) => attachment(candidate).challenge === json.connection && attachment(candidate).owner === s.challenge)
+      if (!client) return
+      if (json.type === 'remove') return this.remove(client, 1008, 'Access denied')
+      const member = attachment(client)
+      if (!member.authenticated || member.admitted || Date.now() > member.expires) return
+      member.admitted = true
+      client.serializeAttachment(member)
+      this.send(client, { type: 'ready', session: member.challenge })
+      return
+    }
+    if (json.type === 'status') {
+      if (
+        ws !== owner ||
+        s.handoffUntil ||
+        json.from !== s.id ||
+        !json.payload ||
+        typeof json.payload !== 'object' ||
+        Array.isArray(json.payload) ||
+        !json.auth ||
+        typeof json.auth !== 'object' ||
+        Array.isArray(json.auth) ||
+        Object.keys(json.auth).length > 63 ||
+        Object.values(json.auth).some((tag) => typeof tag !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(tag))
+      )
+        return this.remove(ws, 1008, 'Invalid status broadcast')
+      for (const client of this.sockets()) {
+        const member = attachment(client)
+        const tag = Object.hasOwn(json.auth, member.challenge) ? json.auth[member.challenge] : undefined
+        if (client !== owner && member.admitted && member.owner === s.challenge && tag) {
+          this.send(client, { type: 'peer', from: s.id, to: member.id, payload: JSON.stringify({ ...json.payload, tag }) }, true)
+        }
+      }
+      return
+    }
+    if (json.type !== 'peer' || json.from !== s.id || typeof json.payload !== 'string') return this.remove(ws, 1008, 'Invalid private message')
+    if (ws !== owner) {
+      if (json.to !== s.room) return this.remove(ws, 1008, 'Only the owner can receive private messages')
+      this.send(owner, { type: 'peer', from: s.id, to: s.room, connection: s.challenge, payload: json.payload }, true, ws)
+      return
+    }
+    // A private response targets one connection, never every copy of an app key.
+    const client = this.sockets().find((candidate) => {
+      const member = attachment(candidate)
+      return member.admitted && member.owner === s.challenge && member.challenge === json.connection && member.id === json.to
+    })
+    if (client) this.send(client, { type: 'peer', from: s.id, to: json.to, payload: json.payload }, true)
+  }
+  webSocketClose(ws: Socket, code: number, reason: string) {
+    this.remove(ws, code, reason)
+  }
+  webSocketError(ws: Socket) {
+    this.remove(ws, 1011, 'Connection error')
+  }
+  async alarm() {
+    let next = Infinity
+    for (const ws of this.sockets()) {
+      const s = attachment(ws)
+      const expires = s.admitted ? s.handoffUntil : Math.min(s.expires, s.handoffUntil ?? Infinity)
+      if (!expires) continue
+      if (expires <= Date.now()) this.remove(ws, 1008, s.admitted ? 'Pairing code expired' : 'Admission timed out')
+      else next = Math.min(next, expires)
+    }
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next)
+  }
+}

@@ -1,0 +1,18 @@
+[Unit]
+Description=Cloudflare Tunnel for Asius storage
+After=network-online.target asius-storage.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+ExecStart=@CLOUDFLARED@ tunnel --no-autoupdate --config /etc/asius/cloudflared.yml run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

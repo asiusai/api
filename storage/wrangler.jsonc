@@ -1,0 +1,49 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "asius-storage",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-08-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "secrets_store_secrets": [
+    {
+      "binding": "STORAGE_S3_ACCESS_KEY_ID",
+      "store_id": "229247a0d899499590772f1afd9e7163",
+      "secret_name": "STORAGE_S3_ACCESS_KEY_ID"
+    },
+    {
+      "binding": "STORAGE_S3_SECRET_ACCESS_KEY",
+      "store_id": "229247a0d899499590772f1afd9e7163",
+      "secret_name": "STORAGE_S3_SECRET_ACCESS_KEY"
+    }
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REGISTRY",
+        "class_name": "DeviceRegistry",
+        "script_name": "asius-api"
+      }
+    ]
+  },
+  "triggers": {
+    "crons": ["17 * * * *"]
+  },
+  "vars": {
+    "STORAGE_S3_ENDPOINT": "https://558df022e422781a34f239d7de72c8ae.r2.cloudflarestorage.com",
+    "STORAGE_S3_BUCKET": "asius-storage",
+    "STORAGE_S3_REGION": "auto",
+    "STORAGE_S3_FORCE_PATH_STYLE": "1",
+    "STORAGE_CORS_ORIGIN": "*",
+    "STORAGE_PUBLIC_BASE_URL": "https://storage.asius.ai",
+    "STORAGE_SHARING_PUBLIC_KEY": "2rm6Ubc4TETdRvxdoyhL7q2xqceTTdLC8UHPm13KezCf",
+    "STORAGE_SHARING_STORAGE_PUBLIC_KEY": "pgBo8DphMNkGftEaLHmwQSidYiUxFaAB7fAme_uR98w3-pyFBjZoNYeNEbmX2fYSlTt7r-WYhJJhvYCW0TJOSzaov4tpnai3N3k7yTxDGCk3UXa6BxWaksi9YpCXoPaYtqRgmgyYjadLJGgkM1JjqvOJwAIpLzcQaPW08jGptbGCDDMo2UdIh1pzsqQA5KuWMvU0VhAnLrA024OCtlhhBqAMZzFkd2N33COUyEA6SOoqDodoLImeHTOC-EMIh3IoUIxtNNNXLdAhtKMXAVOTbyeDxNZ2qoiFwFGEgqqUDVVbNIxwy_CxwuGB0ataL9iAiOPCbxhSCgbNukMvVgXF4_V88Yl8xmUPEhhwbdGe2rItC1W-MHI-kxcG6ywgQVQlMmrMcRvJtonGSjtiNIc95eKtETrOtQlqu6gU3vkUbIsFd8cvh5qX3qkanbUPGdBS6cIiyteZ7ZgUrII7glg7CCI7_ZMOnnaSu-wG9oVR8pM163prF7Ej2aapeQG3lazAD_gjxGJLRdFkjIY5i-ItmdZu_RAei3saP9qjnzqftGAYyxEr2nUG9fqthHeQaGu7D1yvKudI4XxSD8ZzdBi2fcqcZvoM46Bu51YIGEl-xoTNQAelo5dYPqV3rAZvP5jIlOmP2PxFGpIhK9cRzXFWMrgI9NGkg3djsVmUP9ifhKdgIctK_4x8TVBuwJkUzHAzTGbLjOyi36AmLOY3PFUfh2pJfwTL_vsaN7YH2-V3aWlTDdQ0Z2eflEuLFrO_SaqTMgA5Rmh3WCCZfjNVUOxwQ2qunjuLw1nD_yTNBKkz_CwDUutQvbWLVvBrZgJB1xeQUpkld6wo5LQaawR_lugsrBEX4mVw20uudzYtnUAr8MoAtxxMOIOfiQMZIYO-sRqzYZSyWYzFv5gZ44FbNtl8cBp84ngGjRSot0U3ErjIt9FkHcGsnLedE4G7eieYIIsJtNWNpaMaRXAe4AcXx_qLidgaq8MEDQmA8VlUY3qa1gWG2KKuUQOANog0r2cPyraXICyKuDEC33JulmJK-VdoG-BnJ-eRO5Er1HNYJZVSMTMKFvwyHxGToMCc5hqDpxdLBxprtQm8z-Ix-SGFalJ1iBGozsR2VOgVFVimUetkwReRcmB3mpIFWqBzt5mnNvEjNvJX6hG6hBQUydZlO-APHzOT5amB69BmIiKgX9p_O6Wo2QGNcpwK9sk98oOC6qw5s_G-uDOtJEhloFuIUuB4xjInjwiyaVY6E7rD0LbNLzIe8OBqgDhcWaxitjPHF2U8I9Je-LQga2JbCwQPEMAgWNEoybBcZplugmihQwImb_w2Ygk44QMQYpMsussaXWB9bMFFsBgMKRKn7ctiEtajgYCLz9slHvdN_YRFDXnFB2JWH6W4xWkPa5t2C_NRy2bOcSp55SBZMVmEVwbOYdpizoicNpkb1nQKVBtsqlyb8zyvzdK6r2de_sGOFkENXvqU-ysIBQIfLawiy1uqeJB6qFxaxquWX5ilTDa1LiCgblqOl8Jd8JAY8zm_icjNK1s0shoO_YkflitYZXqWzLKYL4Akk3iYnoKgNv_rcgiLO6-YzZeB37fpi5yPm3cC3Vr80_D98WI8fEmFOigdsNdIGA"
+  },
+  "routes": [
+    {
+      "pattern": "storage.asius.ai",
+      "custom_domain": true
+    }
+  ]
+}

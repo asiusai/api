@@ -1,0 +1,31 @@
+{
+  "name": "@asiusai/api",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "scripts": {
+    "dev:api": "wrangler dev --config api/wrangler.jsonc",
+    "dev:storage": "STORAGE_DEVICES=registered bun run storage/src/index.ts",
+    "test": "bun test",
+    "check": "tsc --noEmit",
+    "check:api": "wrangler deploy --dry-run --config api/wrangler.jsonc",
+    "check:storage": "wrangler deploy --dry-run --config storage/wrangler.jsonc",
+    "deploy": "bun scripts/deploy.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260905.1",
+    "@types/bun": "1.4.0",
+    "typescript": "5.9.3",
+    "wrangler": "4.151.2"
+  },
+  "trustedDependencies": [],
+  "overrides": {
+    "undici@>=7.0.0 <7.30.1": "7.30.1"
+  }
+}

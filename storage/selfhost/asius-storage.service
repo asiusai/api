@@ -1,0 +1,24 @@
+[Unit]
+Description=Asius self-hosted recording storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@API_DIR@
+EnvironmentFile=/etc/asius/storage.env
+# Keep generated caches out of the checkout.
+Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+ExecStart=@BUN@ run storage/src/index.ts
+Restart=on-failure
+RestartSec=5
+StateDirectory=asius-storage
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+PrivateTmp=yes
+# User permissions control access to STORAGE_DIR, including custom disks and home folders.
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

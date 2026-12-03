@@ -70,9 +70,24 @@ export function mapboxRequest(url: URL): { url: URL; tile: boolean; json: boolea
   return { url: upstream, tile, json }
 }
 
+// Coarse location of the caller's network from Cloudflare, about 1 km. The app uses it only
+// to center an empty map before any device position exists. It never reaches a device.
+async function networkLocation(request: Request, dependencies: Dependencies): Promise<Response> {
+  const limited = await checkIpLimit(request, dependencies.NAV_RATE_LIMITER, 'locate')
+  if (limited) return failure(limited === 429 ? 'Too many navigation requests. Try again shortly.' : 'Navigation temporarily unavailable', limited)
+  const cf = (request as Request & { cf?: { latitude?: unknown; longitude?: unknown } }).cf
+  const coordinate = (value: unknown) => typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN
+  const latitude = coordinate(cf?.latitude)
+  const longitude = coordinate(cf?.longitude)
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || (latitude === 0 && longitude === 0)) return failure('Location unavailable', 404)
+  const round = (value: number) => Math.round(value * 100) / 100
+  return Response.json({ latitude: round(latitude), longitude: round(longitude) }, { headers: { 'cache-control': 'private, no-store' } })
+}
+
 export async function navigationRequest(request: Request, dependencies: Dependencies): Promise<Response> {
   if (request.method !== 'GET') return failure('Method not allowed', 405)
   const url = new URL(request.url)
+  if (url.pathname === '/v1/nav/locate') return networkLocation(request, dependencies)
   const target = mapboxRequest(url)
   if (!target) return failure('Invalid navigation request', 400)
   const range = request.headers.get('range')

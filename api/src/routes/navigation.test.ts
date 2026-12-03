@@ -238,3 +238,27 @@ test('registry and device limiter failures stop provider access', async () => {
     expect(dependencies.fetch).not.toHaveBeenCalled()
   }
 })
+
+test('network location returns the coarse Cloudflare location without authorization', async () => {
+  const dependencies = setup()
+  const request = new Request('https://api.asius.ai/v1/nav/locate', { headers: { 'cf-connecting-ip': '192.0.2.1' } })
+  Object.defineProperty(request, 'cf', { value: { latitude: '59.43696', longitude: '24.75353' } })
+  const response = await navigationRequest(request, dependencies)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({ latitude: 59.44, longitude: 24.75 })
+  expect(response.headers.get('cache-control')).toBe('private, no-store')
+  expect(dependencies.NAV_RATE_LIMITER.limit).toHaveBeenCalledTimes(1)
+  expect(dependencies.fetch).not.toHaveBeenCalled()
+})
+
+test('network location reports an unknown location and honors the IP limit', async () => {
+  const dependencies = setup()
+  expect((await navigationRequest(new Request('https://api.asius.ai/v1/nav/locate'), dependencies)).status).toBe(404)
+  const partial = new Request('https://api.asius.ai/v1/nav/locate')
+  Object.defineProperty(partial, 'cf', { value: { latitude: '', longitude: '24.7' } })
+  expect((await navigationRequest(partial, dependencies)).status).toBe(404)
+  dependencies.NAV_RATE_LIMITER.limit = mock(async () => ({ success: false }))
+  const request = new Request('https://api.asius.ai/v1/nav/locate')
+  Object.defineProperty(request, 'cf', { value: { latitude: '59.4', longitude: '24.7' } })
+  expect((await navigationRequest(request, dependencies)).status).toBe(429)
+})

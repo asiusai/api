@@ -1,6 +1,7 @@
 import { readLimitedBody } from './body.ts'
 import type { Env } from './env.ts'
 import { navigationRequest } from './routes/navigation.ts'
+import { orbitsRequest } from './routes/orbits.ts'
 import { turnRequest } from './routes/turn.ts'
 
 class RequestTooLarge extends Error {}
@@ -35,12 +36,12 @@ export const handleRequest = async (request: Request, env: Env) => {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: corsHeaders(origin, request.headers.get('access-control-request-headers') ?? '') })
   }
-  const navigationRoute = routePathname.startsWith('/v1/nav/')
-  if (!navigationRoute && routePathname !== '/v1/turn/credentials') return jsonError('Not found', 404, requestId, origin)
+  const route = routePathname.startsWith('/v1/nav/') ? navigationRequest : routePathname === '/v1/turn/credentials' ? turnRequest : routePathname === '/v1/gnss/orbits' ? orbitsRequest : undefined
+  if (!route) return jsonError('Not found', 404, requestId, origin)
 
   try {
     const limitedRequest = await withLimitedBody(request, bodyLimit)
-    const response = navigationRoute ? await navigationRequest(limitedRequest, env) : await turnRequest(limitedRequest, env)
+    const response = await route(limitedRequest, env)
     const headers = new Headers(response.headers)
     if (!headers.has('cache-control')) headers.set('cache-control', 'no-store')
     headers.set('x-content-type-options', 'nosniff')

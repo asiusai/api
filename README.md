@@ -43,6 +43,7 @@ flowchart LR
 | `POST /v1/registration` | Register a device with a signed request and a Turnstile token. |
 | `GET`, `PUT /v1/devices/<address>/storage` | Read or set the storage server of a device. `PUT` needs a device signature. |
 | `POST /v1/turn/credentials` | Issue short-lived TURN credentials for live video. |
+| `GET /v1/gnss/orbits` | Current GPS orbits as u-blox messages, from public [BKG](https://igs.bkg.bund.de/) data. Needs no signature. |
 | `ANY /v1/nav/...` | Authenticated proxy for Mapbox directions, search, and map tiles. |
 
 ### Storage

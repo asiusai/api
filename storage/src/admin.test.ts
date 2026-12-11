@@ -3,10 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { generateKeypair, signMLDSA65, signingPublicKeyFromPrivateKey, toBase64Url } from '../../auth/crypto.ts'
-import { createStorageAdminFetch } from './admin.ts'
+import { createStorageAdminFetch, type StorageAdminOptions } from './admin.ts'
 import { startStorageServer } from './bun-server.ts'
 import { canonicalJSON, sha256Base64Url } from './crypto.ts'
 import { createLocalStorage } from './local-storage.ts'
+import { summaryPath } from './route-path.ts'
 import { createStorageFetch } from './server.ts'
 import { STORAGE_FULL_MESSAGE, UPLOAD_BLOCKED_MESSAGE } from './upload-policy.ts'
 
@@ -14,13 +15,13 @@ const DAY_MS = 86_400_000
 const summary = (routeId: string, status = 'complete') => ({ version: 1, routeId, status, startTime: 1000, durationSeconds: 60, distanceMeters: 200, engagedSeconds: 30, startLocation: null, endLocation: null })
 
 /** A temporary local store, a registered device, the public handler, and the operator handler. */
-async function setup(defaultLimit: number) {
+async function setup(defaultLimit: number, adminOptions: Partial<StorageAdminOptions> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'storage-admin-'))
   const owner = await generateKeypair()
   const storage = createLocalStorage(root)
   const isRegistered = async (id: string) => id === owner.publicKey
   const handle = createStorageFetch(storage, { isRegistered, storageLimitBytes: defaultLimit })
-  const admin = createStorageAdminFetch(storage, { isRegistered, storageLimitBytes: defaultLimit })
+  const admin = createStorageAdminFetch(storage, { isRegistered, storageLimitBytes: defaultLimit, ...adminOptions })
   const call = async (method: string, path: string, value?: unknown) => {
     const body = value === undefined ? '' : JSON.stringify(value)
     const proof = {
@@ -59,7 +60,7 @@ async function setup(defaultLimit: number) {
     if (!put.ok) return put
     return call('POST', `${base}/uploads/complete`, { path, checksumSha256 })
   }
-  return { root, owner: owner.publicKey, base, call, operator, claim, upload, cleanup: () => rm(root, { recursive: true, force: true }) }
+  return { root, storage, keys: owner, owner: owner.publicKey, base, call, handle, operator, claim, upload, cleanup: () => rm(root, { recursive: true, force: true }) }
 }
 
 const routeA = '00000001--0123456789'
@@ -159,7 +160,7 @@ test('the operator API checks its input, and no public server serves it', async 
     expect(await (await s.operator('GET', `/owners/${s.owner}`)).json()).toMatchObject({ indexed: false, usedBytes: 0, routes: [], lastWriteAt: null })
     expect(await (await s.operator('GET', '/owners')).json()).toMatchObject({ owners: [] })
 
-    for (const path of ['/owners', `/owners/${s.owner}`, '/admin/owners', `/v1/${s.owner}/policy`]) {
+    for (const path of ['/owners', `/owners/${s.owner}`, `/owners/${s.owner}/shared-routes`, '/admin/owners', `/v1/${s.owner}/policy`, `/v1/${s.owner}/shared-routes`]) {
       expect((await s.call('GET', path)).status).toBe(404)
       expect((await fetch(`http://127.0.0.1:${server.port}${path}`)).status).toBeGreaterThanOrEqual(400)
     }
@@ -168,6 +169,154 @@ test('the operator API checks its input, and no public server serves it', async 
     expect(await (await s.operator('GET', `/owners/${s.owner}`)).json()).toMatchObject({ blocked: false })
   } finally {
     server.stop(true)
+    await s.cleanup()
+  }
+})
+
+// A signed access document of the test owner. Grants only need the stored format; nothing here decrypts them.
+async function accessDocument(owner: Awaited<ReturnType<typeof generateKeypair>>, readers: string[], options: { authorizedApps?: string[]; activeReaders?: string[]; version?: number } = {}) {
+  const grant = (keyId: string, to: string) => ({ v: 2, alg: 'XWING-HKDF-SHA384-A256GCM', from: owner.publicKey, to, keyId, kem: 'A'.repeat(1494), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(64) })
+  const value = {
+    v: 2,
+    owner: owner.publicKey,
+    signingKey: signingPublicKeyFromPrivateKey(owner.privateKey),
+    version: options.version ?? 3,
+    updatedAt: 1_765_000_000_000,
+    activeKey: 'key-2',
+    authorizedApps: options.authorizedApps ?? [],
+    keys: [
+      { id: 'key-1', createdAt: 1, grants: [owner.publicKey, ...readers].map((to) => grant('key-1', to)) },
+      { id: 'key-2', createdAt: 2, grants: [owner.publicKey, ...(options.activeReaders ?? readers)].map((to) => grant('key-2', to)) },
+    ],
+  }
+  return { ...value, signature: toBase64Url(await signMLDSA65(new TextEncoder().encode(canonicalJSON(value)), owner.privateKey)) }
+}
+
+/** An encrypted summary envelope for the route. The ciphertext is random: storage never decrypts it. */
+function encryptedSummary(owner: string, routeId: string) {
+  const header = new TextEncoder().encode(JSON.stringify({ v: 2, alg: 'HKDF-SHA256-A256GCM', owner, path: summaryPath(routeId), keyId: 'key-2', iv: 'A'.repeat(16), plaintextLength: 10 }))
+  const length = new Uint8Array(4)
+  new DataView(length.buffer).setUint32(0, header.length)
+  return toBase64Url(new Uint8Array([...new TextEncoder().encode('ASIUSDATA2\n'), ...length, ...header, ...crypto.getRandomValues(new Uint8Array(26))]))
+}
+
+test('the owner detail shows the registration, access, public links, pending uploads, and file sizes', async () => {
+  const asius = await generateKeypair()
+  const app = await generateKeypair()
+  const record = { registeredAt: 1_764_000_000_000, terms: '2026-10-22', openpilotTerms: '2', storage: 'https://storage.asius.ai', storageUpdatedAt: 1_764_100_000_000 }
+  const s = await setup(10_000_000, { deviceRecord: async () => record, sharingPublicKey: asius.publicKey, sharingStoragePublicKey: 'X'.repeat(1622) })
+  try {
+    // Before access.json exists.
+    expect(await (await s.operator('GET', `/owners/${s.owner}`)).json()).toMatchObject({ access: null, publications: [], pending: [], indexBytes: null, registration: record, registered: true })
+
+    await s.claim(routeA)
+    expect((await s.upload(routeA, 0, 2_000)).status).toBe(200)
+    expect((await s.upload(routeA, 1, 1_000)).status).toBe(200)
+    const plainSummary = (await (await s.call('GET', `${s.base}/routes/${routeA}`)).json()).plainSummary
+    const published = await s.call('PUT', `${s.base}/routes/${routeA}/public`, {
+      enabled: true,
+      files: [
+        { path: summaryPath(routeA), checksumSha256: await sha256Base64Url(plainSummary) },
+        { path: `routes/${routeA}/0/qlog.zst`, checksumSha256: await sha256Base64Url(new Uint8Array(2_000).fill(1)) },
+      ],
+    })
+    expect(published.status).toBe(200)
+    // A reservation that is still open.
+    expect((await s.call('POST', `${s.base}/uploads`, { path: `routes/${routeA}/2/qlog.zst`, contentLength: 500, plaintextLength: 500, checksumSha256: await sha256Base64Url(new Uint8Array(500)), encryption: 'none' })).status).toBe(200)
+    await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(await accessDocument(s.keys, [asius.publicKey, app.publicKey], { authorizedApps: [app.publicKey] })))
+
+    const detail = await (await s.operator('GET', `/owners/${s.owner}`)).json()
+    expect(detail.registration).toEqual(record)
+    expect(detail.sharing).toEqual({ publicKey: asius.publicKey })
+    expect(detail.access).toMatchObject({ valid: true, version: 3, updatedAt: 1_765_000_000_000, activeKey: 'key-2', authorizedApps: [app.publicKey], sharesWithAsius: true })
+    expect(detail.access.readers.sort()).toEqual([asius.publicKey, app.publicKey].sort())
+    expect(detail.access.keys).toEqual([
+      { id: 'key-1', createdAt: 1, active: false, recipients: [s.owner, asius.publicKey, app.publicKey] },
+      { id: 'key-2', createdAt: 2, active: true, recipients: [s.owner, asius.publicKey, app.publicKey] },
+    ])
+    expect(detail.access.bytes).toBeGreaterThan(10_000)
+    expect(detail.publications).toEqual([{ routeId: routeA, files: 1, summary: true, bytes: expect.any(Number) }])
+    expect(detail.pending).toEqual([{ path: `routes/${routeA}/2/qlog.zst`, bytes: 500, expiresAt: expect.any(Number) }])
+    expect(detail.indexBytes).toBeGreaterThan(0)
+    expect(detail.routes).toEqual([expect.objectContaining({ routeId: routeA, files: 3, segments: 3, fileBytes: { 'qlog.zst': 3_000 }, cleaned: false, deleted: false, reservedBytes: 500 })])
+    expect(detail.routes[0].summaryBytes).toBeGreaterThan(0)
+    expect(detail.routes[0].publicationBytes).toBeGreaterThan(0)
+    // No wrapped keys, file keys, or summary snapshots leave the operator API.
+    const text = JSON.stringify(detail)
+    expect(text).not.toContain('kem')
+    expect(text).not.toContain('ciphertext')
+    expect(text).not.toContain('checksumSha256')
+
+    // A tampered document is invalid and never counts as sharing.
+    const tampered = await accessDocument(s.keys, [asius.publicKey])
+    tampered.version = 4
+    await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(tampered))
+    expect((await (await s.operator('GET', `/owners/${s.owner}`)).json()).access).toMatchObject({ valid: false, version: 4, readers: [], authorizedApps: [], sharesWithAsius: false })
+  } finally {
+    await s.cleanup()
+  }
+})
+
+test('the route summaries are served only when a valid access document grants Asius', async () => {
+  const asius = await generateKeypair()
+  const app = await generateKeypair()
+  const s = await setup(10_000_000, { sharingPublicKey: asius.publicKey, sharingStoragePublicKey: 'X'.repeat(1622) })
+  const shared = (query = '') => s.operator('GET', `/owners/${s.owner}/shared-routes${query}`)
+  try {
+    await s.claim(routeA)
+    const routeEncrypted = '00000002--abcdef0123'
+    expect((await s.call('PUT', `${s.base}/routes/${routeEncrypted}`, { encrypted: encryptedSummary(s.owner, routeEncrypted) })).status).toBe(200)
+
+    // No access document, an app-only document, Asius only on an old key, and a tampered document: refused.
+    expect((await shared()).status).toBe(403)
+    await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(await accessDocument(s.keys, [app.publicKey])))
+    expect((await shared()).status).toBe(403)
+    await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(await accessDocument(s.keys, [asius.publicKey, app.publicKey], { activeReaders: [app.publicKey] })))
+    expect((await shared()).status).toBe(403)
+    const tampered = await accessDocument(s.keys, [asius.publicKey])
+    tampered.updatedAt++
+    await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(tampered))
+    expect((await shared()).status).toBe(403)
+
+    await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(await accessDocument(s.keys, [asius.publicKey, app.publicKey])))
+    const response = await shared()
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    const body = await response.json()
+    expect(body.sharing).toEqual({ publicKey: asius.publicKey, storagePublicKey: 'X'.repeat(1622) })
+    // Only the Asius grants, one per key.
+    expect(body.grants.map((grant: { to: string; keyId: string }) => [grant.to, grant.keyId])).toEqual([
+      [asius.publicKey, 'key-1'],
+      [asius.publicKey, 'key-2'],
+    ])
+    // Newest first: the encrypted route, then the plain one.
+    expect(body.summaries.map((entry: { routeId: string }) => entry.routeId)).toEqual([routeEncrypted, routeA])
+    expect(body.summaries[0]).toMatchObject({ deleted: false, expired: false, encryptedSummary: expect.any(String) })
+    expect(body.summaries[0].plainSummary).toBeUndefined()
+    expect(JSON.parse(body.summaries[1].plainSummary)).toMatchObject({ routeId: routeA, distanceMeters: 200 })
+    expect(body.summaries[1].encryption).toBe('none')
+    expect(body.cursor).toBeNull()
+
+    const first = await (await shared('?limit=1')).json()
+    expect(first.summaries.map((entry: { routeId: string }) => entry.routeId)).toEqual([routeEncrypted])
+    const second = await (await shared(`?limit=1&cursor=${encodeURIComponent(first.cursor)}`)).json()
+    expect(second.summaries.map((entry: { routeId: string }) => entry.routeId)).toEqual([routeA])
+    expect((await shared('?limit=11')).status).toBe(400)
+    expect((await s.operator('PUT', `/owners/${s.owner}/shared-routes`)).status).toBe(404)
+
+    // The public handler never serves it, also not to the owner.
+    expect((await s.call('GET', `${s.base}/shared-routes`)).status).toBe(404)
+  } finally {
+    await s.cleanup()
+  }
+})
+
+test('without the Asius sharing keys the operator API serves no route summaries', async () => {
+  const s = await setup(10_000_000)
+  try {
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes`)).status).toBe(503)
+    expect((await (await s.operator('GET', `/owners/${s.owner}`)).json()).sharing).toEqual({ publicKey: null })
+  } finally {
     await s.cleanup()
   }
 })

@@ -4,7 +4,7 @@ import { DeviceRegistry, DAY_MS, registrationRequest, type RegistrationEnv } fro
 import { relayRequest } from '../src/relay'
 import { storageHomeRequest, storageOrigin } from '../src/storage-home'
 import { generateKeypair, signJWT } from '../../auth/helpers'
-import { REGISTRATION_TERMS } from '../../auth/registration'
+import { deviceRecord, REGISTRATION_TERMS } from '../../auth/registration'
 
 afterEach(() => mock.restore())
 
@@ -248,6 +248,28 @@ test('registered devices publish their storage server for public route links', a
   expect((await put('https://storage.example', device, now)).status).toBe(200)
   expect((await put('', device, now + 1)).status).toBe(200)
   expect(await (await get()).json()).toMatchObject({ storage: '' })
+})
+
+test('the full registration record reaches only Durable Object bindings, never a public route', async () => {
+  const h = harness(),
+    device = await generateKeypair()
+  expect(await deviceRecord(h.env.REGISTRY, device.publicKey)).toBeNull()
+  const before = Date.now()
+  expect((await h.submit(device)).status).toBe(201)
+  const record = await deviceRecord(h.env.REGISTRY, device.publicKey)
+  expect(record).toEqual({ registeredAt: expect.any(Number), terms: REGISTRATION_TERMS, openpilotTerms: '2', storage: null, storageUpdatedAt: null })
+  expect(record!.registeredAt).toBeGreaterThanOrEqual(before)
+  expect((await h.registry.fetch(new Request('https://registry/record/not-an-address'))).status).toBe(400)
+
+  // Public routes answer only whether the device is registered.
+  const env = { ...h.env, CONNECTION_LIMITER: { limit: async () => ({ success: true }) } }
+  expect(await (await registrationRequest(new Request(`https://api.asius.ai/v1/registration/${device.publicKey}`), env)).json()).toEqual({ registered: true })
+  for (const path of [`/v1/registration/record/${device.publicKey}`, `/v1/registration/${device.publicKey}/record`, `/v1/registration/device/${device.publicKey}`]) {
+    const response = await registrationRequest(new Request(`https://api.asius.ai${path}`), env)
+    expect(response.status).toBe(404)
+    expect(await response.text()).not.toContain('registeredAt')
+  }
+  expect((await storageHomeRequest(new Request(`https://api.asius.ai/v1/devices/${device.publicKey}/record`), env)).status).toBeGreaterThanOrEqual(400)
 })
 
 test('storage pointers accept only https origins', () => {

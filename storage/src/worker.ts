@@ -4,7 +4,7 @@ import { createStorageFetch } from './server.ts'
 import { createS3Storage } from './storage.ts'
 import { maintainStorage } from './usage-store.ts'
 import type { DurableObjectNamespace, SecretsStoreSecret } from '@cloudflare/workers-types'
-import { deviceRegistered } from '../../auth/registration.ts'
+import { deviceRecord, deviceRegistered } from '../../auth/registration.ts'
 
 type StorageWorkerEnv = {
   REGISTRY: DurableObjectNamespace
@@ -43,7 +43,12 @@ const storageForEnv = async (env: StorageWorkerEnv) => {
 /** Operator API (src/admin.ts). It has no public route: only a service binding (Asius Ops) reaches this entrypoint. */
 export class StorageAdmin extends WorkerEntrypoint<StorageWorkerEnv> {
   async fetch(request: Request) {
-    return createStorageAdminFetch(await storageForEnv(this.env), { isRegistered: (device) => deviceRegistered(this.env.REGISTRY, device) })(request)
+    return createStorageAdminFetch(await storageForEnv(this.env), {
+      isRegistered: (device) => deviceRegistered(this.env.REGISTRY, device),
+      deviceRecord: (device) => deviceRecord(this.env.REGISTRY, device),
+      sharingPublicKey: this.env.STORAGE_SHARING_PUBLIC_KEY,
+      sharingStoragePublicKey: this.env.STORAGE_SHARING_STORAGE_PUBLIC_KEY,
+    })(request)
   }
 }
 

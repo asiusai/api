@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { Address, decodeJWT, verifyJWT } from '../../auth/helpers.ts'
-import { REGISTRATION_REQUIRED, REGISTRATION_TERMS, REGISTRATION_TERMS_URL } from '../../auth/registration.ts'
+import { type DeviceRecord, REGISTRATION_REQUIRED, REGISTRATION_TERMS, REGISTRATION_TERMS_URL } from '../../auth/registration.ts'
 import { readLimitedBody } from './body.ts'
 
 export type RegistrationEnv = {
@@ -46,6 +46,16 @@ export class DeviceRegistry {
       if (!Address.safeParse(device).success) return Response.json({ error: 'Invalid device key' }, { status: 400 })
       const saved = await this.ctx.storage.get<RegisteredDevice>(`device:${device}`)
       return Response.json({ registered: !!saved })
+    }
+    // The full record, for the storage operator API (deviceRecord). No public route forwards here: registrationRequest forwards only /device/ and /register.
+    if (request.method === 'GET' && path.startsWith('/record/')) {
+      const device = path.slice('/record/'.length)
+      if (!Address.safeParse(device).success) return Response.json({ error: 'Invalid device key' }, { status: 400 })
+      const saved = await this.ctx.storage.get<RegisteredDevice>(`device:${device}`)
+      const record: DeviceRecord | null = saved
+        ? { registeredAt: saved.registeredAt, terms: saved.terms, openpilotTerms: saved.openpilotTerms, storage: saved.storage ?? null, storageUpdatedAt: saved.storageIssuedAt === undefined ? null : saved.storageIssuedAt * 1000 }
+        : null
+      return Response.json({ record })
     }
     if (path.startsWith('/storage/')) return this.storageHome(request, path.slice('/storage/'.length))
     if (path !== '/register' || request.method !== 'POST') return new Response('Not found', { status: 404 })

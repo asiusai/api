@@ -19,7 +19,27 @@ export type StoragePolicy = { blocked: boolean; limitBytes: number | null }
 type SavedPolicy = { blocked?: true; limitBytes?: number; updatedAt: number }
 type Usage = { v: 1; objects: Record<string, AccountedObject>; routes: Record<string, SavedRoute>; policy?: SavedPolicy; lastWriteAt?: number }
 export type UsageOptions = { now?: () => number; registered?: boolean; storageLimitBytes?: number; retentionDays?: number }
-export type UsageRoute = { routeId: string; createdAt: number; expiresAt: number | null; usedBytes: number; reservedBytes: number; files: number; preserved: boolean; deleted: boolean }
+export type UsageRoute = {
+  routeId: string
+  createdAt: number
+  expiresAt: number | null
+  usedBytes: number
+  reservedBytes: number
+  files: number
+  /** Segments with at least one recording file. */
+  segments: number
+  /** Stored bytes per recording file name, for example `qcamera.mp4`. */
+  fileBytes: Record<string, number>
+  summaryBytes: number
+  /** The size of `public.json`; 0 when the route was never published. */
+  publicationBytes: number
+  preserved: boolean
+  deleted: boolean
+  /** Deletion finished: the recordings are gone and only the summary claim stays. */
+  cleaned: boolean
+}
+/** An upload or server write that holds a reservation now. */
+export type UsagePending = { path: string; bytes: number; expiresAt: number }
 export type UsageReport = {
   owner: string
   indexed: boolean
@@ -143,34 +163,52 @@ export class UsageStore {
   }
 
   /** Usage and routes for operators. Reads the index only and never creates it. */
-  async inspect(): Promise<UsageReport & { routes: UsageRoute[] }> {
+  async inspect(): Promise<UsageReport & { routes: UsageRoute[]; pending: UsagePending[]; indexBytes: number | null }> {
     const saved = await this.storage.getText(usagePath(this.owner))
     const state: Usage = saved ? JSON.parse(saved) : { v: 1, objects: {}, routes: {} }
     const bySummary = new Map(Object.keys(state.routes).map((routeId) => [summaryPath(routeId), routeId]))
-    const grouped = new Map<string, { objects: AccountedObject[]; files: number }>()
+    type Group = { objects: AccountedObject[]; files: number; segments: Set<string>; fileBytes: Record<string, number>; summaryBytes: number; publicationBytes: number }
+    const grouped = new Map<string, Group>()
     for (const [path, object] of Object.entries(state.objects)) {
       const routeId = routeForPath(path) ?? bySummary.get(path)
       if (!routeId) continue
-      const group = grouped.get(routeId) ?? { objects: [], files: 0 }
+      const group = grouped.get(routeId) ?? { objects: [], files: 0, segments: new Set(), fileBytes: {}, summaryBytes: 0, publicationBytes: 0 }
       group.objects.push(object)
-      if (/^routes\/[^/]+\/\d+\//.test(path)) group.files++
+      const file = /^routes\/[^/]+\/(\d+)\/([^/]+)$/.exec(path)
+      if (file) {
+        group.files++
+        group.segments.add(file[1])
+        group.fileBytes[file[2]] = (group.fileBytes[file[2]] ?? 0) + object.size
+      } else if (path.endsWith('/public.json')) group.publicationBytes += object.size
+      else if (bySummary.has(path)) group.summaryBytes += object.size
       grouped.set(routeId, group)
     }
     const routes = Object.entries(state.routes)
       .map(([routeId, route]): UsageRoute => {
         const deleted = route.deleted === true
         const preserved = route.preserved && !deleted
+        const group = grouped.get(routeId)
         return {
           routeId,
           createdAt: route.createdAt,
           expiresAt: deleted || preserved ? null : route.createdAt + this.retentionMs,
-          ...sumObjects(grouped.get(routeId)?.objects ?? []),
-          files: grouped.get(routeId)?.files ?? 0,
+          ...sumObjects(group?.objects ?? []),
+          files: group?.files ?? 0,
+          segments: group?.segments.size ?? 0,
+          fileBytes: group?.fileBytes ?? {},
+          summaryBytes: group?.summaryBytes ?? 0,
+          publicationBytes: group?.publicationBytes ?? 0,
           preserved,
           deleted,
+          cleaned: route.cleaned === true,
         }
       })
       .sort((a, b) => b.routeId.localeCompare(a.routeId))
+    // Only sizes and times. The pending text, ETag, and metadata of a server write stay in the index.
+    const pending = Object.entries(state.objects)
+      .filter(([, object]) => object.pending)
+      .map(([path, object]): UsagePending => ({ path, bytes: object.pending!.size, expiresAt: object.pending!.expiresAt }))
+      .sort((a, b) => a.path.localeCompare(b.path))
     const lastRoute = Math.max(0, ...routes.map((route) => route.createdAt))
     return {
       owner: this.owner,
@@ -184,6 +222,8 @@ export class UsageStore {
       preservedCount: routes.filter((route) => route.preserved).length,
       lastWriteAt: state.lastWriteAt ?? (lastRoute || null),
       routes,
+      pending,
+      indexBytes: saved === undefined ? null : sizeOf(saved),
     }
   }
 

@@ -48,6 +48,7 @@ export class StorageAdmin extends WorkerEntrypoint<StorageWorkerEnv> {
       deviceRecord: (device) => deviceRecord(this.env.REGISTRY, device),
       sharingPublicKey: this.env.STORAGE_SHARING_PUBLIC_KEY,
       sharingStoragePublicKey: this.env.STORAGE_SHARING_STORAGE_PUBLIC_KEY,
+      publicBaseUrl: this.env.STORAGE_PUBLIC_BASE_URL,
     })(request)
   }
 }

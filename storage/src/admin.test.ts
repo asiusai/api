@@ -320,3 +320,57 @@ test('without the Asius sharing keys the operator API serves no route summaries'
     await s.cleanup()
   }
 })
+
+test('shared route detail, file URLs, and grants require an active Asius grant and stay off public routes', async () => {
+  const asius = await generateKeypair()
+  const app = await generateKeypair()
+  const s = await setup(10_000_000, { sharingPublicKey: asius.publicKey, sharingStoragePublicKey: 'X'.repeat(1622), publicBaseUrl: 'https://storage.example' })
+  try {
+    await s.claim(routeA)
+    expect((await s.upload(routeA, 0, 2_000)).status).toBe(200)
+    const filePath = `routes/${routeA}/0/qlog.zst`
+
+    // Without an active Asius grant: refused.
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}`)).status).toBe(403)
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/file-url?path=${encodeURIComponent(filePath)}`)).status).toBe(403)
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/grant?keyId=key-2`)).status).toBe(403)
+
+    await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(await accessDocument(s.keys, [asius.publicKey, app.publicKey])))
+
+    const detail = await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}`)
+    expect(detail.status).toBe(200)
+    expect(detail.headers.get('cache-control')).toBe('no-store')
+    const detailBody = await detail.json()
+    expect(detailBody.routeId).toBe(routeA)
+    expect(detailBody.files).toEqual([expect.objectContaining({ path: filePath, segment: 0, name: 'qlog.zst' })])
+    expect(detailBody.grants.map((grant: { keyId: string; to: string }) => [grant.keyId, grant.to])).toEqual([
+      ['key-1', asius.publicKey],
+      ['key-2', asius.publicKey],
+    ])
+
+    const urlResponse = await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/file-url?path=${encodeURIComponent(filePath)}`)
+    expect(urlResponse.status).toBe(200)
+    expect(urlResponse.headers.get('cache-control')).toBe('no-store')
+    const signed = await urlResponse.json()
+    expect(signed.url).toContain('https://storage.example/')
+    expect(signed.object.path).toBe(filePath)
+
+    // Path traversal or another route is rejected.
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/file-url?path=${encodeURIComponent(`routes/${routeB}/0/qlog.zst`)}`)).status).toBe(400)
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/file-url?path=${encodeURIComponent('access.json')}`)).status).toBe(400)
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/file-url?path=${encodeURIComponent(`routes/${routeA}/9/qlog.zst`)}`)).status).toBe(404)
+
+    const grantResponse = await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/grant?keyId=key-2`)
+    expect(grantResponse.status).toBe(200)
+    expect(grantResponse.headers.get('cache-control')).toBe('no-store')
+    expect((await grantResponse.json()).grant).toMatchObject({ keyId: 'key-2', to: asius.publicKey })
+    expect((await s.operator('GET', `/owners/${s.owner}/shared-routes/${routeA}/grant?keyId=missing`)).status).toBe(404)
+
+    // Public storage handler never serves these paths.
+    for (const path of [`/owners/${s.owner}/shared-routes/${routeA}`, `/owners/${s.owner}/shared-routes/${routeA}/file-url?path=${encodeURIComponent(filePath)}`, `/owners/${s.owner}/shared-routes/${routeA}/grant?keyId=key-2`]) {
+      expect((await s.call('GET', path)).status).toBe(404)
+    }
+  } finally {
+    await s.cleanup()
+  }
+})

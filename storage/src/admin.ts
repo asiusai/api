@@ -1,7 +1,7 @@
 import z from 'zod'
 import type { DeviceRecord } from '../../auth/registration.ts'
 import { verifyAccessDocument } from './crypto.ts'
-import { summaryFields } from './route-store.ts'
+import { storedRoute, summaryFields, summaryKey } from './route-store.ts'
 import { AccessDocument, Address, RouteId, type WrappedAccessKey } from './schema.ts'
 import { accessObjectKey } from './server.ts'
 import type { StorageDriver } from './storage.ts'
@@ -19,6 +19,7 @@ export type StorageAdminOptions = UsageOptions & {
   /** The Asius sharing recipient: its address and X-Wing public key (the values of `/v1/config`). */
   sharingPublicKey?: string
   sharingStoragePublicKey?: string
+  publicBaseUrl?: string
 }
 
 /** What `access.json` says. Never holds wrapped keys. */
@@ -43,6 +44,10 @@ export type PublicationReport = { routeId: string; files: number; summary: boole
 const PolicyWrite = z.object({ blocked: z.boolean(), limitBytes: z.number().int().positive().max(1e15).nullable() }).strict()
 const LooseAccess = z.object({ version: z.number().int(), updatedAt: z.number().int() }).partial()
 const StoredPublication = z.object({ enabled: z.boolean(), files: z.object({ path: z.string() }).array() })
+const isRouteFilePath = (routeId: string, path: string) => {
+  const match = /^routes\/([0-9a-f]{8}--[0-9a-f]{10})\/(\d+)\/(qcamera\.mp4|[fed]camera\.mp4|[qr]log\.zst)$/.exec(path)
+  return match?.[1] === routeId
+}
 
 // Each owner costs one index read and one registry check. Bound the parallel subrequests.
 const CONCURRENCY = 8
@@ -121,6 +126,7 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
   const retentionDays = options.retentionDays ?? ROUTE_RETENTION_MS / DAY_MS
   const sharingPublicKey = options.sharingPublicKey?.trim() || undefined
   const sharingStoragePublicKey = options.sharingStoragePublicKey?.trim() || undefined
+  const publicBaseUrl = options.publicBaseUrl?.trim() || undefined
   const usage = (owner: string) => new UsageStore(storage, owner, options)
   // Unknown (null) when the registry fails. The list still loads.
   const registered = async (owner: string) => {
@@ -162,15 +168,20 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
     }
   }
 
+  const requireSharingAccess = async (owner: string) => {
+    if (!sharingPublicKey || !sharingStoragePublicKey) throw errorResponse('Asius sharing is not configured', 503)
+    const access = await loadAccess(storage, owner)
+    if (!access?.document || !sharesWith(access.document, sharingPublicKey)) throw errorResponse('The device does not share recordings with Asius', 403)
+    return { document: access.document, sharing: { publicKey: sharingPublicKey, storagePublicKey: sharingStoragePublicKey } }
+  }
+
   /**
    * The stored route summaries of an owner whose valid `access.json` grants Asius ("Share with Asius"), newest first,
    * with the Asius grants that unwrap their keys. Encrypted summaries stay encrypted; Ops decrypts them.
    * Without the grant this refuses, also for plain routes.
    */
   const sharedRoutes = async (owner: string, url: URL) => {
-    if (!sharingPublicKey || !sharingStoragePublicKey) return errorResponse('Asius sharing is not configured', 503)
-    const access = await loadAccess(storage, owner)
-    if (!access?.document || !sharesWith(access.document, sharingPublicKey)) return errorResponse('The device does not share recordings with Asius', 403)
+    const { document, sharing } = await requireSharingAccess(owner)
     const limit = Number(url.searchParams.get('limit') ?? SUMMARY_PAGE)
     if (!Number.isInteger(limit) || limit < 1 || limit > SUMMARY_PAGE) return errorResponse('Invalid page size', 400)
     const page = await storage.listPage(`${owner}/summaries/`, limit, url.searchParams.get('cursor') || undefined)
@@ -180,8 +191,57 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
       if (!found || !RouteId.safeParse(routeId).success) return null
       return { routeId: routeId as string, updatedAt: object.updatedAt, deleted: found.metadata?.deleted === 'true', expired: found.metadata?.expired === 'true', ...summaryFields(found) }
     })
-    const grants: WrappedAccessKey[] = access.document.keys.flatMap((key) => key.grants.filter((grant) => grant.to === sharingPublicKey))
-    return json({ owner, sharing: { publicKey: sharingPublicKey, storagePublicKey: sharingStoragePublicKey }, grants, summaries: summaries.filter((entry) => entry !== null), cursor: page.cursor ?? null })
+    const grants: WrappedAccessKey[] = document.keys.flatMap((key) => key.grants.filter((grant) => grant.to === sharing.publicKey))
+    return json({ owner, sharing, grants, summaries: summaries.filter((entry) => entry !== null), cursor: page.cursor ?? null })
+  }
+
+  /** One shared route's stored summary, Asius grants, and file inventory. Encrypted bytes stay encrypted; Ops decrypts them. */
+  const sharedRouteDetail = async (owner: string, routeId: string) => {
+    if (!RouteId.safeParse(routeId).success) return errorResponse('Invalid route', 400)
+    const { document, sharing } = await requireSharingAccess(owner)
+    const route = await storedRoute(storage, owner, routeId)
+    if (!route) return errorResponse('Route not found', 404)
+    const grants: WrappedAccessKey[] = document.keys.flatMap((key) => key.grants.filter((grant) => grant.to === sharing.publicKey))
+    const summary = {
+      routeId,
+      updatedAt: route.updatedAt,
+      deleted: false,
+      expired: false,
+      ...(route.plainSummary !== undefined ? { plainSummary: route.plainSummary, encryption: 'none' } : { encryptedSummary: route.encryptedSummary }),
+    }
+    return json({ owner, routeId, sharing, grants, summary, files: route.files })
+  }
+
+  /** A 60-second presigned download URL for one file of a shared route. Never logged or cached. */
+  const sharedRouteFileUrl = async (owner: string, routeId: string, url: URL) => {
+    if (!RouteId.safeParse(routeId).success) return errorResponse('Invalid route', 400)
+    await requireSharingAccess(owner)
+    const path = url.searchParams.get('path') ?? ''
+    if (!isRouteFilePath(routeId, path)) return errorResponse('Invalid route file path', 400)
+    const summary = await storage.head(summaryKey(owner, routeId))
+    if (!summary || summary.metadata?.route !== routeId || summary.metadata.deleted === 'true') return errorResponse('Route not found', 404)
+    const info = await storage.head(`${owner}/${path}`)
+    if (!info?.checksumSha256) return errorResponse('File not found', 404)
+    const presigned = await storage.presignGet({
+      key: `${owner}/${path}`,
+      expiresIn: 60,
+      baseUrl: publicBaseUrl ?? url.origin,
+      object: { owner, path, key: `${owner}/${path}` },
+    })
+    return json(presigned)
+  }
+
+  /** The Asius grant for one key ID of a shared route, so Ops can derive one per-file key on the server. */
+  const sharedRouteGrant = async (owner: string, routeId: string, url: URL) => {
+    if (!RouteId.safeParse(routeId).success) return errorResponse('Invalid route', 400)
+    const { document, sharing } = await requireSharingAccess(owner)
+    const keyId = url.searchParams.get('keyId') ?? ''
+    if (!keyId || keyId.length > 96) return errorResponse('Invalid key ID', 400)
+    const summary = await storage.head(summaryKey(owner, routeId))
+    if (!summary || summary.metadata?.route !== routeId || summary.metadata.deleted === 'true') return errorResponse('Route not found', 404)
+    const grant = document.keys.find((key) => key.id === keyId)?.grants.find((entry) => entry.to === sharing.publicKey)
+    if (!grant) return errorResponse('No Asius grant for this key', 404)
+    return json({ owner, routeId, sharing, grant })
   }
 
   return async (request: Request) => {
@@ -195,6 +255,15 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
         })
         reports.sort((a, b) => b.usedBytes + b.reservedBytes - (a.usedBytes + a.reservedBytes) || a.owner.localeCompare(b.owner))
         return json({ defaultLimitBytes, retentionDays, owners: reports })
+      }
+      const routeMatch = /^\/owners\/([^/]+)\/shared-routes\/([^/]+)(\/file-url|\/grant)?$/.exec(url.pathname)
+      if (routeMatch && request.method === 'GET') {
+        const owner = decodeURIComponent(routeMatch[1])
+        const routeId = decodeURIComponent(routeMatch[2])
+        if (!Address.safeParse(owner).success) return errorResponse('Invalid owner', 400)
+        if (!routeMatch[3]) return await sharedRouteDetail(owner, routeId)
+        if (routeMatch[3] === '/file-url') return await sharedRouteFileUrl(owner, routeId, url)
+        if (routeMatch[3] === '/grant') return await sharedRouteGrant(owner, routeId, url)
       }
       const match = /^\/owners\/([^/]+)(\/policy|\/shared-routes)?$/.exec(url.pathname)
       if (match) {

@@ -109,7 +109,19 @@ test('wrong signatures, scope, terms, and excessive proof lifetimes fail before 
   const h = harness(),
     device = await generateKeypair(),
     stranger = await generateKeypair()
-  for (const changes of [{ openpilotTerms: undefined }, { openpilotTerms: '0' }, { device: stranger.publicKey }, { type: 'pair' }, { aud: 'other-service' }, { terms: 'old' }, { lifetime: 3600 }, { lifetime: -1 }]) {
+  for (const changes of [
+    { openpilotTerms: undefined },
+    { openpilotTerms: '0' },
+    { serial: '' },
+    { serial: 'bad serial' },
+    { serial: 'x'.repeat(65) },
+    { device: stranger.publicKey },
+    { type: 'pair' },
+    { aud: 'other-service' },
+    { terms: 'old' },
+    { lifetime: 3600 },
+    { lifetime: -1 },
+  ]) {
     expect((await h.submit(device, '192.0.2.1', changes)).status).toBe(401)
   }
   expect(h.verify).not.toHaveBeenCalled()
@@ -257,13 +269,24 @@ test('the full registration record reaches only Durable Object bindings, never a
   const before = Date.now()
   expect((await h.submit(device)).status).toBe(201)
   const record = await deviceRecord(h.env.REGISTRY, device.publicKey)
-  expect(record).toEqual({ registeredAt: expect.any(Number), terms: REGISTRATION_TERMS, openpilotTerms: '2', storage: null, storageUpdatedAt: null })
+  expect(record).toEqual({ registeredAt: expect.any(Number), terms: REGISTRATION_TERMS, openpilotTerms: '2', serial: null, storage: null, storageUpdatedAt: null })
   expect(record!.registeredAt).toBeGreaterThanOrEqual(before)
+
+  const withSerial = await generateKeypair()
+  expect((await h.submit(withSerial, '192.0.2.2', { serial: '3615161049' })).status).toBe(201)
+  expect(await deviceRecord(h.env.REGISTRY, withSerial.publicKey)).toEqual({
+    registeredAt: expect.any(Number),
+    terms: REGISTRATION_TERMS,
+    openpilotTerms: '2',
+    serial: '3615161049',
+    storage: null,
+    storageUpdatedAt: null,
+  })
   expect((await h.registry.fetch(new Request('https://registry/record/not-an-address'))).status).toBe(400)
 
   // Public routes answer only whether the device is registered.
   const env = { ...h.env, CONNECTION_LIMITER: { limit: async () => ({ success: true }) } }
-  expect(await (await registrationRequest(new Request(`https://api.asius.ai/v1/registration/${device.publicKey}`), env)).json()).toEqual({ registered: true })
+  expect(await (await registrationRequest(new Request(`https://api.asius.ai/v1/registration/${withSerial.publicKey}`), env)).json()).toEqual({ registered: true })
   for (const path of [`/v1/registration/record/${device.publicKey}`, `/v1/registration/${device.publicKey}/record`, `/v1/registration/device/${device.publicKey}`]) {
     const response = await registrationRequest(new Request(`https://api.asius.ai${path}`), env)
     expect(response.status).toBe(404)

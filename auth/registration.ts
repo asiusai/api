@@ -10,8 +10,8 @@ export async function deviceRegistered(registry: DurableObjectNamespace, device:
   return ((await response.json()) as { registered: boolean }).registered === true
 }
 
-/** The stored registration of one device. Times are Unix milliseconds. `storage` is the signed storage pointer. */
-export type DeviceRecord = { registeredAt: number; terms: string; openpilotTerms: string; storage: string | null; storageUpdatedAt: number | null }
+/** The stored registration of one device. Times are Unix milliseconds. `serial` is optional hardware serial. `storage` is the signed storage pointer. */
+export type DeviceRecord = { registeredAt: number; terms: string; openpilotTerms: string; serial: string | null; storage: string | null; storageUpdatedAt: number | null }
 
 /** The registration record, or null for an unregistered device. Only Durable Object bindings reach this path; no public route forwards to it. */
 export async function deviceRecord(registry: DurableObjectNamespace, device: string): Promise<DeviceRecord | null> {

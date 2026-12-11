@@ -74,9 +74,7 @@ test('the operator list shows usage, routes, and the last write of each owner', 
     expect((await s.upload(routeA, 0, 2_000)).status).toBe(200)
     const list = await (await s.operator('GET', '/owners')).json()
     expect(list).toMatchObject({ defaultLimitBytes: 1_000_000, retentionDays: 30 })
-    expect(list.owners).toEqual([
-      expect.objectContaining({ owner: s.owner, indexed: true, reservedBytes: 0, limitBytes: 1_000_000, customLimitBytes: null, blocked: false, routeCount: 1, preservedCount: 0, registered: true }),
-    ])
+    expect(list.owners).toEqual([expect.objectContaining({ owner: s.owner, indexed: true, reservedBytes: 0, limitBytes: 1_000_000, customLimitBytes: null, blocked: false, routeCount: 1, preservedCount: 0, registered: true })])
     expect(list.owners[0].usedBytes).toBeGreaterThan(2_000)
     expect(list.owners[0].lastWriteAt).toBeGreaterThan(Date.now() - 60_000)
     expect(list.owners[0].routes).toBeUndefined()
@@ -203,11 +201,11 @@ function encryptedSummary(owner: string, routeId: string) {
 test('the owner detail shows the registration, access, public links, pending uploads, and file sizes', async () => {
   const asius = await generateKeypair()
   const app = await generateKeypair()
-  const record = { registeredAt: 1_764_000_000_000, terms: '2026-10-22', openpilotTerms: '2', storage: 'https://storage.asius.ai', storageUpdatedAt: 1_764_100_000_000 }
+  const record = { registeredAt: 1_764_000_000_000, terms: '2026-10-22', openpilotTerms: '2', serial: '3615161049', storage: 'https://storage.asius.ai', storageUpdatedAt: 1_764_100_000_000 }
   const s = await setup(10_000_000, { deviceRecord: async () => record, sharingPublicKey: asius.publicKey, sharingStoragePublicKey: 'X'.repeat(1622) })
   try {
     // Before access.json exists.
-    expect(await (await s.operator('GET', `/owners/${s.owner}`)).json()).toMatchObject({ access: null, publications: [], pending: [], indexBytes: null, registration: record, registered: true })
+    expect(await (await s.operator('GET', `/owners/${s.owner}`)).json()).toMatchObject({ access: null, publications: [], pending: [], indexBytes: null, registration: record, registered: true, serial: '3615161049' })
 
     await s.claim(routeA)
     expect((await s.upload(routeA, 0, 2_000)).status).toBe(200)
@@ -227,6 +225,8 @@ test('the owner detail shows the registration, access, public links, pending upl
 
     const detail = await (await s.operator('GET', `/owners/${s.owner}`)).json()
     expect(detail.registration).toEqual(record)
+    expect(detail.serial).toBe('3615161049')
+    expect((await (await s.operator('GET', '/owners')).json()).owners[0]).toMatchObject({ owner: s.owner, serial: '3615161049', registered: true })
     expect(detail.sharing).toEqual({ publicKey: asius.publicKey })
     expect(detail.access).toMatchObject({ valid: true, version: 3, updatedAt: 1_765_000_000_000, activeKey: 'key-2', authorizedApps: [app.publicKey], sharesWithAsius: true })
     expect(detail.access.readers.sort()).toEqual([asius.publicKey, app.publicKey].sort())

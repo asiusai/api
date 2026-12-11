@@ -136,7 +136,20 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
       return null
     }
   }
-  const withRegistration = async <T extends UsageReport>(report: T) => ({ ...report, registered: await registered(report.owner) })
+  const registrationOf = async (owner: string) => {
+    if (!options.deviceRecord) return { record: null, registered: await registered(owner) }
+    try {
+      const record = await options.deviceRecord(owner)
+      return { record, registered: record !== null }
+    } catch {
+      // An older registry has no record route. Fall back to the plain check.
+      return { record: null, registered: await registered(owner) }
+    }
+  }
+  const withRegistration = async <T extends UsageReport>(report: T) => {
+    const registration = await registrationOf(report.owner)
+    return { ...report, registered: registration.registered, serial: registration.record?.serial ?? null }
+  }
 
   /** Everything storage and the registry know about one owner. Reads only; never creates an index. */
   const detail = async (owner: string) => {
@@ -145,22 +158,14 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
         .inspect()
         .then((inspected) => ({ ...inspected, publicationRoutes: inspected.routes.filter((route) => route.publicationBytes > 0).map((route) => route.routeId) })),
       loadAccess(storage, owner),
-      (async () => {
-        if (!options.deviceRecord) return { record: null, registered: await registered(owner) }
-        try {
-          const record = await options.deviceRecord(owner)
-          return { record, registered: record !== null }
-        } catch {
-          // An older registry has no record route. Fall back to the plain check.
-          return { record: null, registered: await registered(owner) }
-        }
-      })(),
+      registrationOf(owner),
     ])
     return {
       defaultLimitBytes,
       retentionDays,
       ...report,
       registered: registration.registered,
+      serial: registration.record?.serial ?? null,
       registration: registration.record,
       access: access ? accessReport(owner, access.text, access.document, sharingPublicKey) : null,
       publications: await publications(storage, owner, publicationRoutes),

@@ -13,6 +13,7 @@ export type RegistrationEnv = {
   TURNSTILE_SECRET_KEY?: SecretsStoreSecret
   TURNSTILE_HOSTNAMES?: string
 }
+const HardwareSerial = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)
 const Proof = z.object({
   type: z.literal('service-registration'),
   aud: z.literal('asius-services'),
@@ -24,13 +25,14 @@ const Proof = z.object({
     .min(1)
     .max(64)
     .refine((value) => value !== '0'),
+  serial: HardwareSerial.optional(),
   iat: z.number().int(),
   exp: z.number().int(),
 })
 const Submission = z.object({ proof: z.string().max(16384), token: z.string().min(1).max(2048) }).strict()
 export const DAY_MS = 86_400_000
 type Daily = { day: number; total: number; ips: Record<string, number> }
-type RegisteredDevice = { registeredAt: number; terms: string; openpilotTerms: string; storage?: string; storageIssuedAt?: number }
+type RegisteredDevice = { registeredAt: number; terms: string; openpilotTerms: string; serial?: string; storage?: string; storageIssuedAt?: number }
 
 /** A single, strongly consistent object commits both daily limits and the device together. */
 export class DeviceRegistry {
@@ -53,7 +55,14 @@ export class DeviceRegistry {
       if (!Address.safeParse(device).success) return Response.json({ error: 'Invalid device key' }, { status: 400 })
       const saved = await this.ctx.storage.get<RegisteredDevice>(`device:${device}`)
       const record: DeviceRecord | null = saved
-        ? { registeredAt: saved.registeredAt, terms: saved.terms, openpilotTerms: saved.openpilotTerms, storage: saved.storage ?? null, storageUpdatedAt: saved.storageIssuedAt === undefined ? null : saved.storageIssuedAt * 1000 }
+        ? {
+            registeredAt: saved.registeredAt,
+            terms: saved.terms,
+            openpilotTerms: saved.openpilotTerms,
+            serial: saved.serial ?? null,
+            storage: saved.storage ?? null,
+            storageUpdatedAt: saved.storageIssuedAt === undefined ? null : saved.storageIssuedAt * 1000,
+          }
         : null
       return Response.json({ record })
     }
@@ -112,7 +121,13 @@ export class DeviceRegistry {
       if (limited) return limited
       daily.total++
       daily.ips[ipHash] = (daily.ips[ipHash] ?? 0) + 1
-      await storage.put({ daily, [key]: { registeredAt: now, terms: proof.terms, openpilotTerms: proof.openpilotTerms } satisfies RegisteredDevice })
+      const device: RegisteredDevice = {
+        registeredAt: now,
+        terms: proof.terms,
+        openpilotTerms: proof.openpilotTerms,
+        ...(proof.serial ? { serial: proof.serial } : {}),
+      }
+      await storage.put({ daily, [key]: device })
       return Response.json({ registered: true, created: true }, { status: 201 })
     })
   }

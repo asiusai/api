@@ -1,7 +1,7 @@
 import { summaryPath } from './route-path.ts'
 import type { StorageDriver } from './storage.ts'
 import { Address, NO_ENCRYPTION } from './schema.ts'
-import { DAY_MS, DEVICE_STORAGE_BYTES, ROUTE_RETENTION_MS, STORAGE_FULL_MESSAGE, UPLOAD_DISABLED_MESSAGE } from './upload-policy.ts'
+import { DAY_MS, DEVICE_STORAGE_BYTES, ROUTE_RETENTION_MS, STORAGE_FULL_MESSAGE, UPLOAD_BLOCKED_MESSAGE, UPLOAD_DISABLED_MESSAGE } from './upload-policy.ts'
 
 type Pending = {
   id: string
@@ -14,8 +14,25 @@ type Pending = {
 }
 type AccountedObject = { size: number; pending?: Pending }
 type SavedRoute = { createdAt: number; preserved: boolean; deleted?: boolean; cleaned?: boolean }
-type Usage = { v: 1; objects: Record<string, AccountedObject>; routes: Record<string, SavedRoute> }
+/** Operator settings for one owner. `limitBytes` replaces the default quota. A block refuses all growth. */
+export type StoragePolicy = { blocked: boolean; limitBytes: number | null }
+type SavedPolicy = { blocked?: true; limitBytes?: number; updatedAt: number }
+type Usage = { v: 1; objects: Record<string, AccountedObject>; routes: Record<string, SavedRoute>; policy?: SavedPolicy; lastWriteAt?: number }
 export type UsageOptions = { now?: () => number; registered?: boolean; storageLimitBytes?: number; retentionDays?: number }
+export type UsageRoute = { routeId: string; createdAt: number; expiresAt: number | null; usedBytes: number; reservedBytes: number; files: number; preserved: boolean; deleted: boolean }
+export type UsageReport = {
+  owner: string
+  indexed: boolean
+  usedBytes: number
+  reservedBytes: number
+  limitBytes: number
+  customLimitBytes: number | null
+  blocked: boolean
+  policyUpdatedAt: number | null
+  routeCount: number
+  preservedCount: number
+  lastWriteAt: number | null
+}
 const encoder = new TextEncoder()
 const sizeOf = (text: string) => encoder.encode(text).length
 const usagePath = (owner: string) => `${owner}/usage.json`
@@ -23,8 +40,9 @@ const fail = (error: string, status: number): never => {
   throw Response.json({ error }, { status })
 }
 const routeForPath = (path: string) => /^routes\/([^/]+)\//.exec(path)?.[1]
-const totals = (state: Usage) =>
-  Object.values(state.objects).reduce((sum, object) => ({ usedBytes: sum.usedBytes + object.size, reservedBytes: sum.reservedBytes + Math.max(0, (object.pending?.size ?? 0) - object.size) }), { usedBytes: 0, reservedBytes: 0 })
+const sumObjects = (objects: AccountedObject[]) =>
+  objects.reduce((sum, object) => ({ usedBytes: sum.usedBytes + object.size, reservedBytes: sum.reservedBytes + Math.max(0, (object.pending?.size ?? 0) - object.size) }), { usedBytes: 0, reservedBytes: 0 })
+const totals = (state: Usage) => sumObjects(Object.values(state.objects))
 
 // One conditional R2 object serializes byte reservations and preserved/deletion decisions.
 // The object inventory remains authoritative for downloads and file metadata.
@@ -51,6 +69,10 @@ export class UsageStore {
   }
   requireAllowed() {
     if (!this.allowed) fail(UPLOAD_DISABLED_MESSAGE, 403)
+  }
+  /** The owner's custom limit replaces the default. */
+  private limitOf(state: Usage) {
+    return state.policy?.limitBytes ?? this.limit
   }
 
   private async load(): Promise<{ state: Usage; etag: string }> {
@@ -88,10 +110,12 @@ export class UsageStore {
 
   async status(canManage = false) {
     const { state } = await this.load()
+    const blocked = state.policy?.blocked === true
     return {
-      uploadAllowed: this.allowed,
+      uploadAllowed: this.allowed && !blocked,
+      ...(blocked ? { blocked } : {}),
       ...totals(state),
-      limitBytes: this.limit,
+      limitBytes: this.limitOf(state),
       retentionDays: this.retentionDays,
       canManage,
       preserved: Object.entries(state.routes)
@@ -110,6 +134,59 @@ export class UsageStore {
     })
   }
 
+  /** Set the operator policy. Stored data stays. The next reservation follows the new policy. */
+  async setPolicy(policy: StoragePolicy) {
+    await this.change((state) => {
+      state.policy = { ...(policy.blocked ? { blocked: true as const } : {}), ...(policy.limitBytes === null ? {} : { limitBytes: policy.limitBytes }), updatedAt: this.now() }
+    })
+    return this.inspect()
+  }
+
+  /** Usage and routes for operators. Reads the index only and never creates it. */
+  async inspect(): Promise<UsageReport & { routes: UsageRoute[] }> {
+    const saved = await this.storage.getText(usagePath(this.owner))
+    const state: Usage = saved ? JSON.parse(saved) : { v: 1, objects: {}, routes: {} }
+    const bySummary = new Map(Object.keys(state.routes).map((routeId) => [summaryPath(routeId), routeId]))
+    const grouped = new Map<string, { objects: AccountedObject[]; files: number }>()
+    for (const [path, object] of Object.entries(state.objects)) {
+      const routeId = routeForPath(path) ?? bySummary.get(path)
+      if (!routeId) continue
+      const group = grouped.get(routeId) ?? { objects: [], files: 0 }
+      group.objects.push(object)
+      if (/^routes\/[^/]+\/\d+\//.test(path)) group.files++
+      grouped.set(routeId, group)
+    }
+    const routes = Object.entries(state.routes)
+      .map(([routeId, route]): UsageRoute => {
+        const deleted = route.deleted === true
+        const preserved = route.preserved && !deleted
+        return {
+          routeId,
+          createdAt: route.createdAt,
+          expiresAt: deleted || preserved ? null : route.createdAt + this.retentionMs,
+          ...sumObjects(grouped.get(routeId)?.objects ?? []),
+          files: grouped.get(routeId)?.files ?? 0,
+          preserved,
+          deleted,
+        }
+      })
+      .sort((a, b) => b.routeId.localeCompare(a.routeId))
+    const lastRoute = Math.max(0, ...routes.map((route) => route.createdAt))
+    return {
+      owner: this.owner,
+      indexed: saved !== undefined,
+      ...totals(state),
+      limitBytes: this.limitOf(state),
+      customLimitBytes: state.policy?.limitBytes ?? null,
+      blocked: state.policy?.blocked === true,
+      policyUpdatedAt: state.policy?.updatedAt ?? null,
+      routeCount: routes.filter((route) => !route.deleted).length,
+      preservedCount: routes.filter((route) => route.preserved).length,
+      lastWriteAt: state.lastWriteAt ?? (lastRoute || null),
+      routes,
+    }
+  }
+
   async assertActive(routeId: string) {
     const { state } = await this.load()
     if (state.routes[routeId]?.deleted) fail('Route is deleted', 410)
@@ -124,9 +201,10 @@ export class UsageStore {
       object.pending = pending
       state.objects[path] = object
       const after = totals(state)
-      if (after.usedBytes + after.reservedBytes > this.limit && after.usedBytes + after.reservedBytes > before.usedBytes + before.reservedBytes) {
-        return fail(STORAGE_FULL_MESSAGE, 507)
-      }
+      const grows = after.usedBytes + after.reservedBytes > before.usedBytes + before.reservedBytes
+      // A block keeps stored data, reads, and deletion. It refuses every write that needs more space.
+      if (grows && state.policy?.blocked) return fail(UPLOAD_BLOCKED_MESSAGE, 403)
+      if (grows && after.usedBytes + after.reservedBytes > this.limitOf(state)) return fail(STORAGE_FULL_MESSAGE, 507)
       return pending
     })
   }
@@ -135,8 +213,10 @@ export class UsageStore {
     const actual = await this.storage.head(`${this.owner}/${path}`)
     await this.change((state) => {
       if (state.objects[path]?.pending?.id !== id) return
-      if (actual) state.objects[path] = { size: actual.size }
-      else delete state.objects[path]
+      if (actual) {
+        state.objects[path] = { size: actual.size }
+        state.lastWriteAt = this.now()
+      } else delete state.objects[path]
       if (routeId && actual?.metadata?.route === routeId && !state.routes[routeId]) {
         state.routes[routeId] = { createdAt: this.now(), preserved: false }
       }
@@ -235,7 +315,7 @@ export class UsageStore {
       const total = totals(state)
       // Deletion must remain possible at the quota. A client-supplied tombstone
       // must not become a way to write unaccounted encrypted data.
-      if (total.usedBytes + total.reservedBytes + growth > this.limit) text = ''
+      if ((growth > 0 && state.policy?.blocked) || total.usedBytes + total.reservedBytes + growth > this.limitOf(state)) text = ''
       else summary.size += growth
       state.objects[path] = summary
       route.deleted = true

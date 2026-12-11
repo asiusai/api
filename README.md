@@ -63,6 +63,11 @@ All `/v1/<owner>/...` requests need a signature from the device or an authorized
 | `GET`, `PUT /v1/<owner>/routes/<route>/public` | Read or change the public link of a route. |
 | `GET /v1/published/<owner>/<route>` | Read a public route. Needs no signature. |
 
+An operator can block uploads from an owner or give it a custom quota. The policy is in `<owner>/usage.json`.
+A blocked owner gets HTTP 403 for every write that needs more space. Stored recordings, downloads, public links, and deletion keep working.
+The hosted Worker serves the operator API only on its `StorageAdmin` entrypoint, which only a service binding reaches.
+The self-hosted server enforces the same policy and has no operator API.
+
 ## Quick start
 
 Install [Bun](https://bun.sh) 1.4.4, then run these commands from the repository root.

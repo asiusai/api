@@ -1,3 +1,5 @@
+import { WorkerEntrypoint } from 'cloudflare:workers'
+import { createStorageAdminFetch } from './admin.ts'
 import { createStorageFetch } from './server.ts'
 import { createS3Storage } from './storage.ts'
 import { maintainStorage } from './usage-store.ts'
@@ -36,6 +38,13 @@ const storageForEnv = async (env: StorageWorkerEnv) => {
     secretAccessKey,
     forcePathStyle: env.STORAGE_S3_FORCE_PATH_STYLE === '1',
   })
+}
+
+/** Operator API (src/admin.ts). It has no public route: only a service binding (Asius Ops) reaches this entrypoint. */
+export class StorageAdmin extends WorkerEntrypoint<StorageWorkerEnv> {
+  async fetch(request: Request) {
+    return createStorageAdminFetch(await storageForEnv(this.env), { isRegistered: (device) => deviceRegistered(this.env.REGISTRY, device) })(request)
+  }
 }
 
 export default {

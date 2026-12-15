@@ -42,12 +42,12 @@ export const storageFromEnv = (env: Env = process.env): StorageDriver => {
 }
 
 /**
- * STORAGE_DEVICES lists the DongleIds that can use this server, separated by commas or spaces.
+ * STORAGE_DEVICES lists the device keys that can use this server, separated by commas or spaces.
  * The value `registered` instead admits every device registered with the Asius API at REGISTRATION_ORIGIN.
  */
 export const deviceCheckFromEnv = (env: Env = process.env): ((device: string) => Promise<boolean>) => {
   const devices = env.STORAGE_DEVICES?.split(/[\s,]+/).filter(Boolean) ?? []
-  if (!devices.length) throw new Error('STORAGE_DEVICES is required: list permitted DongleIds, or use "registered" for Asius-registered devices')
+  if (!devices.length) throw new Error('STORAGE_DEVICES is required: list permitted device keys, or use "registered" for Asius-registered devices')
   if (devices.length === 1 && devices[0] === 'registered') {
     const origin = secureOrigin(env.REGISTRATION_ORIGIN ?? 'https://api.asius.ai', 'REGISTRATION_ORIGIN')
     return async (device) => {
@@ -57,7 +57,7 @@ export const deviceCheckFromEnv = (env: Env = process.env): ((device: string) =>
     }
   }
   const invalid = devices.find((device) => !Address.safeParse(device).success)
-  if (invalid) throw new Error(`STORAGE_DEVICES contains an invalid DongleId: ${invalid}`)
+  if (invalid) throw new Error(`STORAGE_DEVICES contains an invalid device key: ${invalid}`)
   const allowed = new Set(devices)
   return async (device) => allowed.has(device)
 }

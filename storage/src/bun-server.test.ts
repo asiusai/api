@@ -10,13 +10,13 @@ import { createLocalStorage } from './local-storage.ts'
 
 afterEach(() => mock.restore())
 
-test('self-hosted storage admits only listed DongleIds', async () => {
+test('self-hosted storage admits only listed device keys', async () => {
   const [allowed, other] = await Promise.all([generateKeypair(), generateKeypair()])
   const check = deviceCheckFromEnv({ STORAGE_DEVICES: ` ${allowed.publicKey},\n` })
   expect(await check(allowed.publicKey)).toBe(true)
   expect(await check(other.publicKey)).toBe(false)
   expect(() => deviceCheckFromEnv({})).toThrow('STORAGE_DEVICES is required')
-  expect(() => deviceCheckFromEnv({ STORAGE_DEVICES: 'not-a-key' })).toThrow('invalid DongleId')
+  expect(() => deviceCheckFromEnv({ STORAGE_DEVICES: 'not-a-key' })).toThrow('invalid device key')
 })
 
 test('the registered keyword checks the Asius device registry', async () => {

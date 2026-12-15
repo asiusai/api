@@ -20,11 +20,6 @@ const Proof = z.object({
   device: Address,
   challenge: z.string().regex(/^[a-f0-9]{64}$/),
   terms: z.literal(REGISTRATION_TERMS),
-  openpilotTerms: z
-    .string()
-    .min(1)
-    .max(64)
-    .refine((value) => value !== '0'),
   serial: HardwareSerial.optional(),
   iat: z.number().int(),
   exp: z.number().int(),
@@ -32,7 +27,7 @@ const Proof = z.object({
 const Submission = z.object({ proof: z.string().max(16384), token: z.string().min(1).max(2048) }).strict()
 export const DAY_MS = 86_400_000
 type Daily = { day: number; total: number; ips: Record<string, number> }
-type RegisteredDevice = { registeredAt: number; terms: string; openpilotTerms: string; serial?: string; storage?: string; storageIssuedAt?: number }
+type RegisteredDevice = { registeredAt: number; terms: string; serial?: string; storage?: string; storageIssuedAt?: number }
 
 /** A single, strongly consistent object commits both daily limits and the device together. */
 export class DeviceRegistry {
@@ -58,7 +53,6 @@ export class DeviceRegistry {
         ? {
             registeredAt: saved.registeredAt,
             terms: saved.terms,
-            openpilotTerms: saved.openpilotTerms,
             serial: saved.serial ?? null,
             storage: saved.storage ?? null,
             storageUpdatedAt: saved.storageIssuedAt === undefined ? null : saved.storageIssuedAt * 1000,
@@ -124,7 +118,6 @@ export class DeviceRegistry {
       const device: RegisteredDevice = {
         registeredAt: now,
         terms: proof.terms,
-        openpilotTerms: proof.openpilotTerms,
         ...(proof.serial ? { serial: proof.serial } : {}),
       }
       await storage.put({ daily, [key]: device })

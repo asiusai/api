@@ -201,7 +201,7 @@ function encryptedSummary(owner: string, routeId: string) {
 test('the owner detail shows the registration, access, public links, pending uploads, and file sizes', async () => {
   const asius = await generateKeypair()
   const app = await generateKeypair()
-  const record = { registeredAt: 1_764_000_000_000, terms: '2026-10-22', openpilotTerms: '2', serial: '3615161049', storage: 'https://storage.asius.ai', storageUpdatedAt: 1_764_100_000_000 }
+  const record = { registeredAt: 1_764_000_000_000, terms: '2026-12-15', serial: '3615161049', storage: 'https://storage.asius.ai', storageUpdatedAt: 1_764_100_000_000 }
   const s = await setup(10_000_000, { deviceRecord: async () => record, sharingPublicKey: asius.publicKey, sharingStoragePublicKey: 'X'.repeat(1622) })
   try {
     // Before access.json exists.

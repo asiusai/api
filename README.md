@@ -1,6 +1,6 @@
 # Asius API
 
-Backend services for [Asius](https://asius.ai) openpilot devices and the [Asius app](https://app.asius.ai).
+Backend services for [Asius](https://asius.ai) devices and the [Asius app](https://app.asius.ai).
 The services connect devices to apps, register devices, and store encrypted drive recordings.
 
 | Service | Production URL | Source | Runtime |

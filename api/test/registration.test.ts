@@ -48,7 +48,7 @@ function harness() {
   })
   const submit = async (identity: Awaited<ReturnType<typeof generateKeypair>>, ip = '192.0.2.1', changes: Record<string, unknown> = {}) => {
     const challenge = crypto.randomUUID().replaceAll('-', '').repeat(2)
-    const proof = await signJWT({ type: 'service-registration', aud: 'asius-services', device: identity.publicKey, challenge, terms: REGISTRATION_TERMS, openpilotTerms: '2', ...changes }, identity.privateKey, {
+    const proof = await signJWT({ type: 'service-registration', aud: 'asius-services', device: identity.publicKey, challenge, terms: REGISTRATION_TERMS, ...changes }, identity.privateKey, {
       expiresInSeconds: typeof changes.lifetime === 'number' ? changes.lifetime : 300,
     })
     const request = new Request('https://registry/register', { method: 'POST', headers: { 'X-Registration-IP': ip }, body: JSON.stringify({ proof, token: challenge }) })
@@ -110,8 +110,7 @@ test('wrong signatures, scope, terms, and excessive proof lifetimes fail before 
     device = await generateKeypair(),
     stranger = await generateKeypair()
   for (const changes of [
-    { openpilotTerms: undefined },
-    { openpilotTerms: '0' },
+    { terms: '2026-10-22' },
     { serial: '' },
     { serial: 'bad serial' },
     { serial: 'x'.repeat(65) },
@@ -269,7 +268,7 @@ test('the full registration record reaches only Durable Object bindings, never a
   const before = Date.now()
   expect((await h.submit(device)).status).toBe(201)
   const record = await deviceRecord(h.env.REGISTRY, device.publicKey)
-  expect(record).toEqual({ registeredAt: expect.any(Number), terms: REGISTRATION_TERMS, openpilotTerms: '2', serial: null, storage: null, storageUpdatedAt: null })
+  expect(record).toEqual({ registeredAt: expect.any(Number), terms: REGISTRATION_TERMS, serial: null, storage: null, storageUpdatedAt: null })
   expect(record!.registeredAt).toBeGreaterThanOrEqual(before)
 
   const withSerial = await generateKeypair()
@@ -277,7 +276,6 @@ test('the full registration record reaches only Durable Object bindings, never a
   expect(await deviceRecord(h.env.REGISTRY, withSerial.publicKey)).toEqual({
     registeredAt: expect.any(Number),
     terms: REGISTRATION_TERMS,
-    openpilotTerms: '2',
     serial: '3615161049',
     storage: null,
     storageUpdatedAt: null,

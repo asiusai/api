@@ -1,6 +1,9 @@
+import { OpenAPIHono } from '@hono/zod-openapi'
 import { fail, toErrorResponse, withRequestId } from '../../auth/errors.ts'
 import { memoryReplayGuard, verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
 import { isAddress } from '../../schema/address.ts'
+import { registerAsiusSecurity, registerRoute } from '../../schema/openapi.ts'
+import { STORAGE_OPENAPI_INFO, storageRoutes } from './routes.ts'
 import {
   AccessDocument,
   CompleteUploadRequest,
@@ -402,29 +405,74 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     return fail('method_not_allowed', 'Method not allowed')
   }
 
-  const handle = async (request: Request) => {
+  const app = new OpenAPIHono()
+  registerAsiusSecurity(app)
+  app.options('*', () => new Response(null, { status: 204 }))
+
+  const healthHandler = () => json({ service: 'asius-storage', version: options.version ?? 'dev', status: 'ok' })
+  app.get('/', healthHandler)
+  registerRoute(app, storageRoutes.health, healthHandler)
+  app.doc31('/openapi.json', STORAGE_OPENAPI_INFO)
+
+  registerRoute(app, storageRoutes.config, async (c) => {
+    await limited(options.ipLimiter, c.req.raw.headers.get('cf-connecting-ip') ?? 'local')
+    return json(StorageConfig.parse({ sharingPublicKey: options.sharingPublicKey?.trim() || undefined, sharingStoragePublicKey: options.sharingStoragePublicKey?.trim() || undefined }))
+  })
+
+  app.all('/v1/blob/*', async (c) => {
+    await limited(options.ipLimiter, c.req.raw.headers.get('cf-connecting-ip') ?? 'local')
+    if (!storage.handleLocalBlobRequest) return fail('not_found', 'Not found')
+    const url = new URL(c.req.raw.url)
+    return storage.handleLocalBlobRequest(c.req.raw, url.pathname.slice('/v1/blob/'.length))
+  })
+
+  const handlePublished = async (c: { req: { raw: Request } }) => {
+    const request = c.req.raw
     const url = new URL(request.url)
-    if (request.method === 'OPTIONS') return new Response(null, { status: 204 })
-    if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) return json({ service: 'asius-storage', version: options.version ?? 'dev', status: 'ok' })
     await limited(options.ipLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
-    if (request.method === 'GET' && url.pathname === '/v1/config') {
-      return json(StorageConfig.parse({ sharingPublicKey: options.sharingPublicKey?.trim() || undefined, sharingStoragePublicKey: options.sharingStoragePublicKey?.trim() || undefined }))
-    }
-    if (url.pathname.startsWith('/v1/blob/') && storage.handleLocalBlobRequest) return storage.handleLocalBlobRequest(request, url.pathname.slice('/v1/blob/'.length))
-    const publishedMatch = /^\/v1\/published\/([^/]+)\/([^/]+)(?:\/(file-url))?$/.exec(url.pathname)
-    if (publishedMatch) {
-      if (request.method !== 'GET') return fail('method_not_allowed', 'Method not allowed')
-      await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
-      const [, owner, id, fileUrl] = publishedMatch
-      if (!isAddress(owner)) return fail('bad_request', 'Invalid owner')
-      if (!(await registered(owner))) return fail('not_found', 'This recording is private or unavailable')
-      return published(owner, recordingId(id), url, fileUrl ? (url.searchParams.get('path') ?? '') : undefined)
-    }
+    if (request.method !== 'GET') return fail('method_not_allowed', 'Method not allowed')
+    await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+    const match = /^\/v1\/published\/([^/]+)\/([^/]+)(?:\/(file-url))?$/.exec(url.pathname)
+    if (!match) return fail('not_found', 'Not found')
+    const [, owner, id, fileUrl] = match
+    if (!isAddress(owner)) return fail('bad_request', 'Invalid owner')
+    if (!(await registered(owner))) return fail('not_found', 'This recording is private or unavailable')
+    return published(owner, recordingId(id), url, fileUrl ? (url.searchParams.get('path') ?? '') : undefined)
+  }
+
+  registerRoute(app, storageRoutes.getPublished, handlePublished)
+  registerRoute(app, storageRoutes.getPublishedFileUrl, handlePublished)
+  app.all('/v1/published/:owner/:recording', handlePublished)
+  app.all('/v1/published/:owner/:recording/file-url', handlePublished)
+
+  const handleOwner = async (c: { req: { raw: Request } }) => {
+    const request = c.req.raw
+    const url = new URL(request.url)
+    await limited(options.ipLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
     const ownerMatch = /^\/v1\/([^/]+)(\/.*)$/.exec(url.pathname)
     if (!ownerMatch) return fail('not_found', 'Not found')
     if (!isAddress(ownerMatch[1])) return fail('bad_request', 'Invalid owner')
     return ownerRequest(request, url, ownerMatch[1], ownerMatch[2])
   }
+
+  registerRoute(app, storageRoutes.getAccess, handleOwner)
+  registerRoute(app, storageRoutes.putAccess, handleOwner)
+  registerRoute(app, storageRoutes.getStorageStatus, handleOwner)
+  registerRoute(app, storageRoutes.presignUpload, handleOwner)
+  registerRoute(app, storageRoutes.completeUpload, handleOwner)
+  registerRoute(app, storageRoutes.downloads, handleOwner)
+  registerRoute(app, storageRoutes.listRecordings, handleOwner)
+  registerRoute(app, storageRoutes.getRecording, handleOwner)
+  registerRoute(app, storageRoutes.putRecording, handleOwner)
+  registerRoute(app, storageRoutes.deleteRecording, handleOwner)
+  registerRoute(app, storageRoutes.listRecordingFiles, handleOwner)
+  registerRoute(app, storageRoutes.putPreservation, handleOwner)
+  registerRoute(app, storageRoutes.getPublication, handleOwner)
+  registerRoute(app, storageRoutes.putPublication, handleOwner)
+  app.all('/v1/:owner/*', handleOwner)
+
+  app.notFound(() => fail('not_found', 'Not found'))
+  app.onError((error) => toErrorResponse(error))
 
   const cors = {
     'access-control-allow-origin': options.corsOrigin ?? '*',
@@ -437,7 +485,7 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     const requestId = crypto.randomUUID()
     let response: Response
     try {
-      response = await handle(request)
+      response = await app.fetch(request)
     } catch (error) {
       response = toErrorResponse(error)
     }

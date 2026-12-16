@@ -1,9 +1,27 @@
+import { OpenAPIHono, createRoute, z } from '@hono/zod-openapi'
 import { errorResponse, toErrorResponse, withRequestId } from '../../auth/errors.ts'
 import { durableReplayGuard } from '../../auth/replay.ts'
-import { GNSS_EPHEMERIS_PATH } from '../../schema/api.ts'
+import { Address } from '../../schema/address.ts'
+import {
+  DeviceRegistration,
+  GNSS_EPHEMERIS_CONTENT_TYPE,
+  GNSS_EPHEMERIS_PATH,
+  Health,
+  NavDirections,
+  NavLocation,
+  NavPlace,
+  NavSearchResult,
+  RegistrationConfig,
+  RegistrationRequest,
+  RegistrationStatus,
+  StorageHome,
+  StorageHomeWrite,
+  TurnCredentials,
+} from '../../schema/api.ts'
+import { ASIUS_SIGNATURE_SECURITY, errorResponses, jsonContent, registerAsiusSecurity, registerRoute } from '../../schema/openapi.ts'
 import type { Env } from './env.ts'
 import { deviceRequest } from './registration.ts'
-import { isRelayPath, relayRequest } from './relay.ts'
+import { relayRequest } from './relay.ts'
 import { navigationRequest } from './routes/navigation.ts'
 import { orbitsRequest } from './routes/orbits.ts'
 import { turnRequest } from './routes/turn.ts'
@@ -20,17 +38,277 @@ const CORS = {
   'access-control-max-age': '86400',
 }
 
-async function route(request: Request, env: Env) {
-  const { pathname } = new URL(request.url)
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204 })
-  if (pathname === '/health') return Response.json({ service: 'asius-api', version: env.CF_VERSION_METADATA?.id ?? 'dev', status: 'ok' })
-  if (isRelayPath(pathname)) return relayRequest(request, env)
-  const replay = durableReplayGuard(env.NONCES)
-  if (pathname.startsWith('/v1/registration/') || pathname.startsWith('/v1/devices/')) return deviceRequest(request, env, replay)
-  if (pathname.startsWith('/v1/nav/')) return navigationRequest(request, { ...env, replay })
-  if (pathname === '/v1/turn/credentials') return turnRequest(request, { ...env, replay })
-  if (pathname === GNSS_EPHEMERIS_PATH) return orbitsRequest(request, env)
-  return errorResponse('not_found', 'Not found')
+export const API_OPENAPI_INFO = {
+  openapi: '3.1.0',
+  info: {
+    title: 'Asius API',
+    version: '1.0.0',
+    description: 'Relay rooms, device registration, storage pointers, TURN credentials, navigation proxy, and GNSS broadcast orbits on api.asius.ai.',
+  },
+  servers: [{ url: 'https://api.asius.ai', description: 'Production' }],
+}
+
+const AddressParam = z.object({ address: Address.describe('Device identity address') })
+const RelayParams = z.object({
+  room: Address.describe('Room address (the device identity for /v1/room, or pairing room for /v1/handoff)'),
+  identity: Address.describe('Caller identity address'),
+})
+
+const healthRoute = createRoute({
+  method: 'get',
+  path: '/health',
+  tags: ['System'],
+  summary: 'Service health',
+  description: 'Returns service name, deployed version identifier, and status.',
+  responses: { 200: jsonContent(Health, 'Service is healthy') },
+})
+
+const registrationConfigRoute = createRoute({
+  method: 'get',
+  path: '/v1/registration/config',
+  tags: ['Registration'],
+  summary: 'Registration configuration',
+  description: 'Returns whether factory certificate verification is configured and the current Asius terms version and URL.',
+  responses: { 200: jsonContent(RegistrationConfig, 'Registration configuration') },
+})
+
+const getRegistrationRoute = createRoute({
+  method: 'get',
+  path: '/v1/devices/{address}/registration',
+  tags: ['Registration'],
+  summary: 'Check device registration',
+  description: 'Returns whether a device address is registered with Asius services.',
+  request: { params: AddressParam },
+  responses: { 200: jsonContent(RegistrationStatus, 'Registration state'), ...errorResponses(400) },
+})
+
+const postRegistrationRoute = createRoute({
+  method: 'post',
+  path: '/v1/devices/{address}/registration',
+  tags: ['Registration'],
+  summary: 'Register a device',
+  description: 'Registers a device using a device-signed request carrying its factory ML-DSA-65 certificate and accepted terms version. Idempotent on retry.',
+  security: ASIUS_SIGNATURE_SECURITY,
+  request: {
+    params: AddressParam,
+    body: { required: true, content: { 'application/json': { schema: RegistrationRequest } } },
+  },
+  responses: {
+    200: jsonContent(DeviceRegistration, 'Device already registered'),
+    201: jsonContent(DeviceRegistration, 'Device newly registered'),
+    ...errorResponses(400, 401, 403, 413, 429, 503),
+  },
+})
+
+const getStorageHomeRoute = createRoute({
+  method: 'get',
+  path: '/v1/devices/{address}/storage',
+  tags: ['Storage pointer'],
+  summary: 'Get device storage server',
+  description: 'Returns the HTTPS origin of the storage server holding the device recordings, or an empty string if storage is disabled.',
+  request: { params: AddressParam },
+  responses: { 200: jsonContent(StorageHome, 'Storage server pointer'), ...errorResponses(400) },
+})
+
+const putStorageHomeRoute = createRoute({
+  method: 'put',
+  path: '/v1/devices/{address}/storage',
+  tags: ['Storage pointer'],
+  summary: 'Set device storage server',
+  description: 'Sets or clears the HTTPS storage origin for a device. Must be signed by the device itself; newer signature timestamps win.',
+  security: ASIUS_SIGNATURE_SECURITY,
+  request: {
+    params: AddressParam,
+    body: { required: true, content: { 'application/json': { schema: StorageHomeWrite } } },
+  },
+  responses: { 200: jsonContent(StorageHome, 'Updated storage server pointer'), ...errorResponses(400, 401, 403, 413, 429, 503) },
+})
+
+const turnCredentialsRoute = createRoute({
+  method: 'post',
+  path: '/v1/turn/credentials',
+  tags: ['Live video'],
+  summary: 'Issue TURN credentials',
+  description: 'Issues short-lived WebRTC ICE/TURN server credentials for live video. Must be signed by a registered device with an empty body.',
+  security: ASIUS_SIGNATURE_SECURITY,
+  responses: { 200: jsonContent(TurnCredentials, 'Short-lived ICE servers'), ...errorResponses(400, 401, 403, 429, 502, 503) },
+})
+
+const gnssOrbitsRoute = createRoute({
+  method: 'get',
+  path: GNSS_EPHEMERIS_PATH,
+  tags: ['GNSS'],
+  summary: 'GPS broadcast ephemerides',
+  description: 'Returns current GPS broadcast ephemerides from public BKG IGS data as concatenated 76-byte UBX-MGA-GPS-EPH binary messages. No signature required.',
+  responses: {
+    200: {
+      description: 'Concatenated 76-byte UBX-MGA-GPS-EPH messages',
+      content: { [GNSS_EPHEMERIS_CONTENT_TYPE]: { schema: z.string().openapi({ format: 'binary' }) } },
+    },
+    ...errorResponses(429, 502, 503),
+  },
+})
+
+const navLocateRoute = createRoute({
+  method: 'get',
+  path: '/v1/nav/locate',
+  tags: ['Navigation'],
+  summary: 'Coarse network location',
+  description: 'Returns coarse caller coordinates (~1 km precision) from the edge network to center an empty map. No signature required.',
+  responses: { 200: jsonContent(NavLocation, 'Approximate latitude and longitude'), ...errorResponses(404, 429) },
+})
+
+const navSearchRoute = createRoute({
+  method: 'get',
+  path: '/v1/nav/search',
+  tags: ['Navigation'],
+  summary: 'Search places',
+  description: 'Searches places for navigation autocomplete. Signed by a registered device.',
+  security: ASIUS_SIGNATURE_SECURITY,
+  request: {
+    query: z.object({
+      q: z.string().min(1).describe('Search query'),
+      session: z.string().min(16).max(64).describe('Session token grouping search and place retrieval'),
+      limit: z.string().optional().describe('Maximum suggestions (1..10)'),
+      language: z.string().optional().describe('BCP-47 language tag'),
+      near: z.string().optional().describe('Proximity bias as `<lon>,<lat>`'),
+    }),
+  },
+  responses: { 200: jsonContent(NavSearchResult, 'Place suggestions'), ...errorResponses(400, 401, 403, 429, 502, 503) },
+})
+
+const navPlaceRoute = createRoute({
+  method: 'get',
+  path: '/v1/nav/places/{id}',
+  tags: ['Navigation'],
+  summary: 'Retrieve place coordinates',
+  description: 'Resolves a suggestion ID from `/v1/nav/search` into coordinates and address details. Signed by a registered device.',
+  security: ASIUS_SIGNATURE_SECURITY,
+  request: {
+    params: z.object({ id: z.string().min(1).describe('Place suggestion ID') }),
+    query: z.object({ session: z.string().min(16).max(64).describe('Same session token used in `/v1/nav/search`') }),
+  },
+  responses: { 200: jsonContent(NavPlace, 'Resolved place'), ...errorResponses(400, 401, 403, 429, 502, 503) },
+})
+
+const navDirectionsRoute = createRoute({
+  method: 'get',
+  path: '/v1/nav/directions',
+  tags: ['Navigation'],
+  summary: 'Get driving directions',
+  description: 'Computes up to 3 routes with turn-by-turn steps, banner instructions, geometry, and per-segment speed limits. Signed by a registered device.',
+  security: ASIUS_SIGNATURE_SECURITY,
+  request: {
+    query: z.object({
+      from: z.string().describe('Origin as `<lon>,<lat>`'),
+      to: z.string().describe('Destination as `<lon>,<lat>`'),
+      bearing: z.string().optional().describe('Initial heading in degrees (0..360)'),
+      alternatives: z.string().optional().describe('`true` to request alternative routes'),
+      language: z.string().optional().describe('BCP-47 language tag'),
+    }),
+  },
+  responses: { 200: jsonContent(NavDirections, 'Driving routes'), ...errorResponses(400, 401, 403, 429, 502, 503) },
+})
+
+const navTilesRoute = createRoute({
+  method: 'get',
+  path: '/v1/nav/tiles/{z}/{x}/{y}.pbf',
+  tags: ['Navigation'],
+  summary: 'Fetch street vector tile',
+  description: 'Returns one Mapbox Vector Tile (zoom 0..16), or HTTP 204 when the tile has no coverage. Signed by a registered device.',
+  security: ASIUS_SIGNATURE_SECURITY,
+  request: {
+    params: z.object({
+      z: z.string().describe('Zoom level (0..16)'),
+      x: z.string().describe('Tile X coordinate'),
+      y: z.string().describe('Tile Y coordinate'),
+    }),
+  },
+  responses: {
+    200: {
+      description: 'Vector tile payload',
+      content: { 'application/vnd.mapbox-vector-tile': { schema: z.string().openapi({ format: 'binary' }) } },
+    },
+    204: { description: 'Empty tile (no coverage)' },
+    ...errorResponses(400, 401, 403, 429, 502, 503),
+  },
+})
+
+const relayRoomRoute = createRoute({
+  method: 'get',
+  path: '/v1/room/{room}/{identity}',
+  tags: ['Relay'],
+  summary: 'Join device relay room (WebSocket)',
+  description: 'Upgrades to a WebSocket relay room between a registered device (`room`) and an authorized app (`identity`). Peers authenticate a challenge and encrypt messages end to end.',
+  request: { params: RelayParams },
+  responses: {
+    101: { description: 'Switching Protocols (WebSocket established)' },
+    ...errorResponses(400, 403, 426, 429, 503),
+  },
+})
+
+const relayHandoffRoute = createRoute({
+  method: 'get',
+  path: '/v1/handoff/{room}/{identity}',
+  tags: ['Relay'],
+  summary: 'Join pairing handoff room (WebSocket)',
+  description: 'Upgrades to a short-lived WebSocket room for pairing a new app with a device.',
+  request: { params: RelayParams },
+  responses: {
+    101: { description: 'Switching Protocols (WebSocket established)' },
+    ...errorResponses(400, 426, 429, 503),
+  },
+})
+
+export function createApiApp() {
+  const app = new OpenAPIHono<{ Bindings: Env }>()
+  registerAsiusSecurity(app)
+
+  app.options('*', () => new Response(null, { status: 204 }))
+
+  registerRoute(app, healthRoute, (c) => Response.json({ service: 'asius-api', version: c.env?.CF_VERSION_METADATA?.id ?? 'dev', status: 'ok' }))
+  app.doc31('/openapi.json', API_OPENAPI_INFO)
+
+  const handleDevice = (c: { req: { raw: Request }; env: Env }) => deviceRequest(c.req.raw, c.env, durableReplayGuard(c.env.NONCES))
+  const handleNav = (c: { req: { raw: Request }; env: Env }) => navigationRequest(c.req.raw, { ...c.env, replay: durableReplayGuard(c.env.NONCES) })
+  const handleTurn = (c: { req: { raw: Request }; env: Env }) => turnRequest(c.req.raw, { ...c.env, replay: durableReplayGuard(c.env.NONCES) })
+  const handleOrbits = (c: { req: { raw: Request }; env: Env }) => orbitsRequest(c.req.raw, c.env)
+  const handleRelay = (c: { req: { raw: Request }; env: Env }) => relayRequest(c.req.raw, c.env)
+
+  registerRoute(app, registrationConfigRoute, handleDevice)
+  registerRoute(app, getRegistrationRoute, handleDevice)
+  registerRoute(app, postRegistrationRoute, handleDevice)
+  registerRoute(app, getStorageHomeRoute, handleDevice)
+  registerRoute(app, putStorageHomeRoute, handleDevice)
+  registerRoute(app, turnCredentialsRoute, handleTurn)
+  registerRoute(app, gnssOrbitsRoute, handleOrbits)
+  registerRoute(app, navLocateRoute, handleNav)
+  registerRoute(app, navSearchRoute, handleNav)
+  registerRoute(app, navPlaceRoute, handleNav)
+  registerRoute(app, navDirectionsRoute, handleNav)
+  registerRoute(app, navTilesRoute, handleNav, '/v1/nav/tiles/:z/:x/:tile')
+  registerRoute(app, relayRoomRoute, handleRelay)
+  registerRoute(app, relayHandoffRoute, handleRelay)
+
+  // Preserve exact 405 / 400 error codes on wrong methods or malformed subpaths.
+  app.all('/v1/registration/*', handleDevice)
+  app.all('/v1/devices/*', handleDevice)
+  app.all('/v1/nav/*', handleNav)
+  app.all('/v1/turn/credentials', handleTurn)
+  app.all(GNSS_EPHEMERIS_PATH, handleOrbits)
+  app.all('/v1/room/*', handleRelay)
+  app.all('/v1/handoff/*', handleRelay)
+
+  app.notFound(() => errorResponse('not_found', 'Not found'))
+  app.onError((error) => toErrorResponse(error))
+
+  return app
+}
+
+const app = createApiApp()
+
+export function apiOpenApiDocument() {
+  return app.getOpenAPI31Document(API_OPENAPI_INFO)
 }
 
 // The API Worker serves device rooms, registration, storage pointers, navigation, TURN, and GNSS data on api.asius.ai.
@@ -39,7 +317,7 @@ export default {
     const requestId = crypto.randomUUID()
     let response: Response
     try {
-      response = await route(request, env)
+      response = await app.fetch(request, env)
     } catch (error) {
       response = toErrorResponse(error)
     }

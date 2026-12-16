@@ -61,7 +61,7 @@ export const storageRoutes = {
     tags: ['System'],
     summary: 'Storage configuration',
     description: 'Returns the optional public sharing keys advertised by this storage server. No signature required.',
-    responses: { 200: jsonContent(StorageConfig, 'Public storage configuration'), ...errorResponses(429) },
+    responses: { 200: jsonContent(StorageConfig, 'Public storage configuration'), ...errorResponses(429, 503) },
   }),
 
   getPublished: createRoute({
@@ -71,7 +71,7 @@ export const storageRoutes = {
     summary: 'Read a published recording',
     description: 'Returns the published snapshot, summary, file metadata, and per-file decryption keys (for encrypted recordings) of a publicly shared recording. No signature required.',
     request: { params: RecordingParams },
-    responses: { 200: jsonContent(PublishedRecording, 'Published recording snapshot'), ...errorResponses(400, 404, 429) },
+    responses: { 200: jsonContent(PublishedRecording, 'Published recording snapshot'), ...errorResponses(400, 404, 429, 503) },
   }),
 
   getPublishedFileUrl: createRoute({
@@ -84,7 +84,7 @@ export const storageRoutes = {
       params: RecordingParams,
       query: z.object({ path: z.string().min(1).describe('Object path of the file (`recordings/<id>/files/<file>`)') }),
     },
-    responses: { 200: jsonContent(PresignedUrl, 'Presigned download URL'), ...errorResponses(400, 404, 429) },
+    responses: { 200: jsonContent(PresignedUrl, 'Presigned download URL'), ...errorResponses(400, 404, 429, 503) },
   }),
 
   getAccess: createRoute({
@@ -95,7 +95,7 @@ export const storageRoutes = {
     description: 'Returns the signed access document listing authorized apps and wrapped recording keys.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: OwnerParam },
-    responses: { 200: jsonContent(AccessDocument, 'Signed access document'), ...errorResponses(400, 401, 403, 404, 429) },
+    responses: { 200: jsonContent(AccessDocument, 'Signed access document'), ...errorResponses(400, 401, 403, 404, 429, 503) },
   }),
 
   putAccess: createRoute({
@@ -109,7 +109,7 @@ export const storageRoutes = {
       params: OwnerParam,
       body: { required: true, content: { 'application/json': { schema: AccessDocument } } },
     },
-    responses: { 200: jsonContent(AccessDocument, 'Stored access document'), ...errorResponses(400, 401, 403, 409, 413, 429) },
+    responses: { 200: jsonContent(AccessDocument, 'Stored access document'), ...errorResponses(400, 401, 403, 409, 413, 429, 503) },
   }),
 
   getStorageStatus: createRoute({
@@ -120,7 +120,7 @@ export const storageRoutes = {
     description: 'Returns used bytes, reserved bytes, quota limit, retention days, preserved recording IDs, and management permission.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: OwnerParam },
-    responses: { 200: jsonContent(StorageStatus, 'Storage usage and policy'), ...errorResponses(400, 401, 403, 429) },
+    responses: { 200: jsonContent(StorageStatus, 'Storage usage and policy'), ...errorResponses(400, 401, 403, 429, 503) },
   }),
 
   presignUpload: createRoute({
@@ -136,7 +136,7 @@ export const storageRoutes = {
     },
     responses: {
       200: jsonContent(z.union([PresignedUrl, UploadReady]), 'Presigned upload URL or deduplicated confirmation'),
-      ...errorResponses(400, 401, 403, 409, 410, 413, 429, 507),
+      ...errorResponses(400, 401, 403, 409, 410, 413, 429, 503, 507),
     },
   }),
 
@@ -151,7 +151,7 @@ export const storageRoutes = {
       params: OwnerParam,
       body: { required: true, content: { 'application/json': { schema: CompleteUploadRequest } } },
     },
-    responses: { 200: jsonContent(UploadCompletion, 'Confirmed file path'), ...errorResponses(400, 401, 403, 404, 409, 429) },
+    responses: { 200: jsonContent(UploadCompletion, 'Confirmed file path'), ...errorResponses(400, 401, 403, 404, 409, 410, 413, 429, 503) },
   }),
 
   downloads: createRoute({
@@ -165,7 +165,7 @@ export const storageRoutes = {
       params: OwnerParam,
       body: { required: true, content: { 'application/json': { schema: DownloadRequest } } },
     },
-    responses: { 200: jsonContent(DownloadUrls, 'Presigned download URLs'), ...errorResponses(400, 401, 403, 404, 429) },
+    responses: { 200: jsonContent(DownloadUrls, 'Presigned download URLs'), ...errorResponses(400, 401, 403, 404, 413, 429, 503) },
   }),
 
   listRecordings: createRoute({
@@ -176,7 +176,7 @@ export const storageRoutes = {
     description: 'Lists recordings for an owner, newest first by `createdAt`, with cursor pagination.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: OwnerParam, query: PageQuery },
-    responses: { 200: jsonContent(RecordingList, 'Page of recordings'), ...errorResponses(400, 401, 403, 429) },
+    responses: { 200: jsonContent(RecordingList, 'Page of recordings'), ...errorResponses(400, 401, 403, 429, 503) },
   }),
 
   getRecording: createRoute({
@@ -187,7 +187,7 @@ export const storageRoutes = {
     description: 'Returns metadata and the stored summary (`encryptedSummary` or plain `summary`) for one recording.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: RecordingParams },
-    responses: { 200: jsonContent(Recording, 'Recording metadata and summary'), ...errorResponses(400, 401, 403, 404, 429) },
+    responses: { 200: jsonContent(Recording, 'Recording metadata and summary'), ...errorResponses(400, 401, 403, 404, 429, 503) },
   }),
 
   putRecording: createRoute({
@@ -201,7 +201,7 @@ export const storageRoutes = {
       params: RecordingParams,
       body: { required: true, content: { 'application/json': { schema: SummaryWrite } } },
     },
-    responses: { 200: jsonContent(SummaryWriteResult, 'Updated summary etag'), ...errorResponses(400, 401, 403, 409, 410, 412, 413, 429, 507) },
+    responses: { 200: jsonContent(SummaryWriteResult, 'Updated summary etag'), ...errorResponses(400, 401, 403, 409, 410, 412, 413, 429, 503, 507) },
   }),
 
   deleteRecording: createRoute({
@@ -215,7 +215,7 @@ export const storageRoutes = {
       params: RecordingParams,
       body: { required: true, content: { 'application/json': { schema: SummaryWrite } } },
     },
-    responses: { 200: jsonContent(SummaryWriteResult, 'Deleted summary etag'), ...errorResponses(400, 401, 403, 409, 412, 413, 429) },
+    responses: { 200: jsonContent(SummaryWriteResult, 'Deleted summary etag'), ...errorResponses(400, 401, 403, 404, 409, 410, 412, 413, 429, 503) },
   }),
 
   listRecordingFiles: createRoute({
@@ -226,7 +226,7 @@ export const storageRoutes = {
     description: 'Lists uploaded files belonging to a recording with sizes, checksums, and encryption state.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: RecordingParams, query: PageQuery },
-    responses: { 200: jsonContent(RecordingFileList, 'Page of stored files'), ...errorResponses(400, 401, 403, 404, 429) },
+    responses: { 200: jsonContent(RecordingFileList, 'Page of stored files'), ...errorResponses(400, 401, 403, 404, 429, 503) },
   }),
 
   putPreservation: createRoute({
@@ -240,7 +240,7 @@ export const storageRoutes = {
       params: RecordingParams,
       body: { required: true, content: { 'application/json': { schema: PreservationWrite } } },
     },
-    responses: { 200: jsonContent(StorageStatus, 'Updated storage status'), ...errorResponses(400, 401, 403, 404, 410, 429) },
+    responses: { 200: jsonContent(StorageStatus, 'Updated storage status'), ...errorResponses(400, 401, 403, 404, 410, 413, 429, 503) },
   }),
 
   getPublication: createRoute({
@@ -251,7 +251,7 @@ export const storageRoutes = {
     description: 'Returns whether a recording is publicly shared and how many files are published.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: RecordingParams },
-    responses: { 200: jsonContent(PublicationStatus, 'Publication state'), ...errorResponses(400, 401, 403, 429) },
+    responses: { 200: jsonContent(PublicationStatus, 'Publication state'), ...errorResponses(400, 401, 403, 429, 503) },
   }),
 
   putPublication: createRoute({
@@ -265,7 +265,7 @@ export const storageRoutes = {
       params: RecordingParams,
       body: { required: true, content: { 'application/json': { schema: PublicationWrite } } },
     },
-    responses: { 200: jsonContent(PublicationStatus, 'Updated publication state'), ...errorResponses(400, 401, 403, 404, 409, 410, 429) },
+    responses: { 200: jsonContent(PublicationStatus, 'Updated publication state'), ...errorResponses(400, 401, 403, 404, 409, 410, 413, 429, 503) },
   }),
 }
 

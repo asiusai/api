@@ -46,6 +46,7 @@
     { "name": "CONNECTION_LIMITER", "namespace_id": "2001", "simple": { "limit": 120, "period": 60 } },
     { "name": "REGISTRATION_LIMITER", "namespace_id": "2002", "simple": { "limit": 20, "period": 60 } },
     { "name": "STORAGE_HOME_LIMITER", "namespace_id": "2004", "simple": { "limit": 30, "period": 60 } },
+    { "name": "DEVICE_READ_LIMITER", "namespace_id": "2005", "simple": { "limit": 120, "period": 60 } },
     { "name": "HANDOFF_LIMITER", "namespace_id": "2003", "simple": { "limit": 20, "period": 60 } },
     { "name": "DEVICE_TURN_LIMITER", "namespace_id": "1008", "simple": { "limit": 10, "period": 60 } },
     { "name": "DEVICE_SEARCH_LIMITER", "namespace_id": "1005", "simple": { "limit": 60, "period": 60 } },

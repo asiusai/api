@@ -70,6 +70,7 @@ export function testEnv(overrides: Partial<Env> = {}) {
     FACTORY_PUBLIC_KEYS: TEST_FACTORY_PUBLIC_KEY,
     REGISTRATION_LIMITER: allow,
     STORAGE_HOME_LIMITER: allow,
+    DEVICE_READ_LIMITER: allow,
     CONNECTION_LIMITER: allow,
     HANDOFF_LIMITER: allow,
     DEVICE_SEARCH_LIMITER: allow,

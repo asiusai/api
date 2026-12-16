@@ -12,6 +12,7 @@ export type RegistrationEnv = {
   REGISTRY: DurableObjectNamespace
   REGISTRATION_LIMITER: RateLimiter
   STORAGE_HOME_LIMITER: RateLimiter
+  DEVICE_READ_LIMITER: RateLimiter
   FACTORY_PUBLIC_KEYS?: string
 }
 const LEGACY_OBJECT = 'devices'
@@ -130,6 +131,9 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   if (!device) return errorResponse('not_found', 'Not found')
   if (!Address.safeParse(device).success) return errorResponse('bad_request', 'Invalid device address')
   if (request.method === 'GET') {
+    const ip = request.headers.get('cf-connecting-ip')
+    if (!ip) return errorResponse('unavailable', 'Client address unavailable')
+    if (await limited(env.DEVICE_READ_LIMITER, ip)) return errorResponse('rate_limited', 'Too many requests. Try again in one minute.', { retryAfter: 60 })
     if (resource === 'registration') return forward(await shardFetch(env, 'device', device))
     const response = await shardFetch(env, 'storage', device)
     return response.ok ? Response.json(StorageHome.parse(await response.json()), { headers: { 'cache-control': 'public, max-age=60' } }) : forward(response)

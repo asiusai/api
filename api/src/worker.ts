@@ -79,7 +79,7 @@ const getRegistrationRoute = createRoute({
   summary: 'Check device registration',
   description: 'Returns whether a device address is registered with Asius services.',
   request: { params: AddressParam },
-  responses: { 200: jsonContent(RegistrationStatus, 'Registration state'), ...errorResponses(400) },
+  responses: { 200: jsonContent(RegistrationStatus, 'Registration state'), ...errorResponses(400, 429, 503) },
 })
 
 const postRegistrationRoute = createRoute({
@@ -107,7 +107,7 @@ const getStorageHomeRoute = createRoute({
   summary: 'Get device storage server',
   description: 'Returns the HTTPS origin of the storage server holding the device recordings, or an empty string if storage is disabled.',
   request: { params: AddressParam },
-  responses: { 200: jsonContent(StorageHome, 'Storage server pointer'), ...errorResponses(400) },
+  responses: { 200: jsonContent(StorageHome, 'Storage server pointer'), ...errorResponses(400, 404, 429, 503) },
 })
 
 const putStorageHomeRoute = createRoute({
@@ -121,7 +121,7 @@ const putStorageHomeRoute = createRoute({
     params: AddressParam,
     body: { required: true, content: { 'application/json': { schema: StorageHomeWrite } } },
   },
-  responses: { 200: jsonContent(StorageHome, 'Updated storage server pointer'), ...errorResponses(400, 401, 403, 413, 429, 503) },
+  responses: { 200: jsonContent(StorageHome, 'Updated storage server pointer'), ...errorResponses(400, 401, 403, 409, 413, 429, 503) },
 })
 
 const turnCredentialsRoute = createRoute({

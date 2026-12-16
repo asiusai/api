@@ -33,7 +33,7 @@ async function setup(defaultLimit: number, adminOptions: Partial<StorageAdminOpt
     const bytes = new Uint8Array(size).fill(segment + 1)
     const path = `recordings/${routeId}/files/${segment}/qlog.zst`
     const checksumSha256 = await sha256Base64Url(bytes)
-    const reserved = await call('POST', `${base}/uploads`, { path, contentLength: size, plaintextLength: size, checksumSha256, encryption: 'none' })
+    const reserved = await call('POST', `${base}/uploads/presign`, { path, contentLength: size, plaintextLength: size, checksumSha256, encryption: 'none' })
     if (!reserved.ok) return reserved
     const signed = await reserved.json()
     const put = await handle(new Request(signed.url, { method: 'PUT', headers: { ...signed.headers, 'content-length': String(size) }, body: bytes }))
@@ -200,7 +200,7 @@ test('the owner detail shows the registration, access, public links, pending upl
     })
     expect(published.status).toBe(200)
     // A reservation that is still open.
-    expect((await s.call('POST', `${s.base}/uploads`, { path: `recordings/${routeA}/files/2/qlog.zst`, contentLength: 500, plaintextLength: 500, checksumSha256: await sha256Base64Url(new Uint8Array(500)), encryption: 'none' })).status).toBe(200)
+    expect((await s.call('POST', `${s.base}/uploads/presign`, { path: `recordings/${routeA}/files/2/qlog.zst`, contentLength: 500, plaintextLength: 500, checksumSha256: await sha256Base64Url(new Uint8Array(500)), encryption: 'none' })).status).toBe(200)
     await s.storage.putText(`${s.owner}/access.json`, JSON.stringify(await accessDocument(s.keys, [asius.publicKey, app.publicKey], { authorizedApps: [app.publicKey] })))
 
     const detail = await (await s.operator('GET', `/owners/${s.owner}`)).json()

@@ -24,7 +24,6 @@ import {
   summaryPath,
   EncryptedSummaryWrite,
   RecordingSummary,
-  type PublishedRecording,
 } from '../../schema/storage.ts'
 import { fromBase64Url } from '../../auth/crypto.ts'
 import { accessAllowsPublication, accessAllowsReader, sha256Base64Url, verifyAccessDocument } from './crypto.ts'
@@ -178,24 +177,51 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
   const presignGet = (owner: string, path: string, url: URL, expiresIn = DEFAULT_PRESIGN_EXPIRES_SECONDS) =>
     storage.presignGet({ key: `${owner}/${path}`, expiresIn: Math.min(expiresIn, MAX_PRESIGN_EXPIRES_SECONDS), baseUrl: baseUrl(url), path })
 
-  const published = async (owner: string, id: string, url: URL, file?: string) => {
+  const loadPublishedSnapshot = async (owner: string, id: string) => {
     const publication = await loadPublication(storage, owner, id)
     const recording = publication.enabled ? await storedRecording(storage, owner, id) : undefined
-    if (!recording) return fail('not_found', 'This recording is private or unavailable')
+    if (!recording) return undefined
     const files = recording.files.filter((entry) => publication.files.some((key) => key.path === entry.path && key.checksumSha256 === entry.checksumSha256))
-    if (file !== undefined) {
-      const match = files.find((entry) => entry.path === file)
-      if (!match) return fail('not_found', 'This file is not published')
-      return json(await presignGet(owner, match.path, url, PUBLISHED_FILE_URL_SECONDS))
+    const keys = publication.files.filter((key) => key.path === summaryPath(id) || files.some((entry) => entry.path === key.path))
+    return { publication, recording, files, keys }
+  }
+
+  const publishedRecordingResponse = async (owner: string, id: string) => {
+    const snap = await loadPublishedSnapshot(owner, id)
+    if (!snap) return undefined
+    const info = await storage.head(summaryKey(owner, id))
+    return json({
+      ...entryOf(id, { ...info!, etag: snap.recording.stored.etag, metadata: snap.recording.stored.metadata }),
+      ...(snap.publication.summary ? { summary: snap.publication.summary, encryption: NO_ENCRYPTION } : { encryptedSummary: snap.publication.encryptedSummary }),
+      keys: snap.keys,
+    })
+  }
+
+  const publishedFilesResponse = async (owner: string, id: string) => {
+    const snap = await loadPublishedSnapshot(owner, id)
+    if (!snap) return undefined
+    return json({ files: snap.files, cursor: null })
+  }
+
+  const publishedDownloadsResponse = async (owner: string, value: unknown, url: URL) => {
+    const request = parsed(DownloadRequest, value, 'Invalid download request')
+    const byRecording = new Map<string, string[]>()
+    for (const path of request.paths) {
+      const parsedPath = parseFilePath(path)
+      if (!parsedPath) return undefined
+      const list = byRecording.get(parsedPath.recordingId) ?? []
+      list.push(path)
+      byRecording.set(parsedPath.recordingId, list)
     }
-    const body: PublishedRecording = {
-      owner,
-      recordingId: id,
-      ...(publication.summary ? { summary: publication.summary, encryption: NO_ENCRYPTION } : { encryptedSummary: publication.encryptedSummary }),
-      files,
-      keys: publication.files.filter((key) => key.path === summaryPath(id) || files.some((entry) => entry.path === key.path)),
+    for (const [id, paths] of byRecording) {
+      const snap = await loadPublishedSnapshot(owner, id)
+      if (!snap) return undefined
+      for (const path of paths) {
+        if (!snap.files.some((entry) => entry.path === path)) return undefined
+      }
     }
-    return json(body)
+    const urls = await Promise.all(request.paths.map((path) => presignGet(owner, path, url, PUBLISHED_FILE_URL_SECONDS)))
+    return json({ urls })
   }
 
   const putPublication = async (owner: string, id: string, auth: Auth, usage: UsageStore) => {
@@ -330,20 +356,36 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
 
   const ownerRequest = async (request: Request, url: URL, owner: string, route: string) => {
     const body = await readBody(request)
-    const claims = await verifyRequest(request, body, { audience: baseUrl(url), replay, now: (options.now ?? Date.now)() })
-    await limited(options.identityLimiter, claims.identity)
-    let value: unknown
-    if (body.length) {
+    const method = request.method
+    const parseBody = () => {
+      if (!body.length) return undefined
       try {
-        value = JSON.parse(new TextDecoder().decode(body))
+        return JSON.parse(new TextDecoder().decode(body))
       } catch {
         return fail('invalid_json', 'Invalid JSON')
       }
     }
+    const recPublicMatch = /^\/recordings\/([^/]+)(\/files)?$/.exec(route)
+    const isPublicCapable = (route === '/downloads/presign' && method === 'POST') || (Boolean(recPublicMatch) && method === 'GET')
+
+    if (!request.headers.has('authorization') && isPublicCapable) {
+      await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+      if (!(await registered(owner))) return fail('not_found', 'This recording is private or unavailable')
+      if (route === '/downloads/presign') {
+        const res = await publishedDownloadsResponse(owner, parseBody(), url)
+        return res ?? fail('not_found', 'This file is not published')
+      }
+      const id = recordingId(recPublicMatch![1])
+      const res = recPublicMatch![2] ? await publishedFilesResponse(owner, id) : await publishedRecordingResponse(owner, id)
+      return res ?? fail('not_found', 'This recording is private or unavailable')
+    }
+
+    const claims = await verifyRequest(request, body, { audience: baseUrl(url), replay, now: (options.now ?? Date.now)() })
+    await limited(options.identityLimiter, claims.identity)
+    const value = parseBody()
     const auth: Auth = { identity: claims.identity, json: value }
     if (!(await registered(owner))) return fail('registration_required', 'Connect over Bluetooth and enable Asius services in the app.')
     const usage = new UsageStore(storage, owner, { ...options, registered: true })
-    const method = request.method
     if (route === '/access') {
       if (method === 'GET') {
         await requireRead(storage, owner, auth)
@@ -355,11 +397,13 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
       await requireRead(storage, owner, auth)
       return json(await usage.status(await canManage(storage, owner, auth.identity)))
     }
-    if (route === '/uploads' && method === 'POST') return presignUpload(owner, auth, url, usage)
+    if (route === '/uploads/presign' && method === 'POST') return presignUpload(owner, auth, url, usage)
     if (route === '/uploads/complete' && method === 'POST') return completeUpload(owner, auth, usage)
     if (route === '/downloads/presign' && method === 'POST') {
-      await requireRead(storage, owner, auth)
-      return downloads(owner, auth, url)
+      if (await canRead(storage, owner, auth.identity)) return downloads(owner, auth, url)
+      await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+      const res = await publishedDownloadsResponse(owner, auth.json, url)
+      return res ?? fail('forbidden', 'Not allowed to read these recordings')
     }
     if (route === '/recordings' && method === 'GET') {
       await requireRead(storage, owner, auth)
@@ -369,11 +413,15 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     if (!rawId) return fail('not_found', 'Not found')
     const id = recordingId(rawId)
     if (!sub && method === 'GET') {
-      await requireRead(storage, owner, auth)
-      const stored = await claim(storage, owner, id)
-      if (!stored) return fail('not_found', 'Recording not found')
-      const info = await storage.head(summaryKey(owner, id))
-      return json({ ...entryOf(id, { ...info!, etag: stored.etag, metadata: stored.metadata }), ...summaryFields(stored) })
+      if (await canRead(storage, owner, auth.identity)) {
+        const stored = await claim(storage, owner, id)
+        if (!stored) return fail('not_found', 'Recording not found')
+        const info = await storage.head(summaryKey(owner, id))
+        return json({ ...entryOf(id, { ...info!, etag: stored.etag, metadata: stored.metadata }), ...summaryFields(stored) })
+      }
+      await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+      const res = await publishedRecordingResponse(owner, id)
+      return res ?? fail('forbidden', 'Not allowed to read these recordings')
     }
     if (!sub && method === 'PUT') {
       requireOwner(auth, owner)
@@ -385,8 +433,10 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
       return writeSummary(storage, owner, id, auth.json, true, usage)
     }
     if (sub === '/files' && method === 'GET') {
-      await requireRead(storage, owner, auth)
-      return listFiles(owner, id, url)
+      if (await canRead(storage, owner, auth.identity)) return listFiles(owner, id, url)
+      await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+      const res = await publishedFilesResponse(owner, id)
+      return res ?? fail('forbidden', 'Not allowed to read these recordings')
     }
     if (sub === '/preservation' && method === 'PUT') {
       await requireManage(storage, owner, auth)
@@ -425,25 +475,6 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     const url = new URL(c.req.raw.url)
     return storage.handleLocalBlobRequest(c.req.raw, url.pathname.slice('/v1/blob/'.length))
   })
-
-  const handlePublished = async (c: { req: { raw: Request } }) => {
-    const request = c.req.raw
-    const url = new URL(request.url)
-    await limited(options.ipLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
-    if (request.method !== 'GET') return fail('method_not_allowed', 'Method not allowed')
-    await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
-    const match = /^\/v1\/published\/([^/]+)\/([^/]+)(?:\/(file-url))?$/.exec(url.pathname)
-    if (!match) return fail('not_found', 'Not found')
-    const [, owner, id, fileUrl] = match
-    if (!isAddress(owner)) return fail('bad_request', 'Invalid owner')
-    if (!(await registered(owner))) return fail('not_found', 'This recording is private or unavailable')
-    return published(owner, recordingId(id), url, fileUrl ? (url.searchParams.get('path') ?? '') : undefined)
-  }
-
-  registerRoute(app, storageRoutes.getPublished, handlePublished)
-  registerRoute(app, storageRoutes.getPublishedFileUrl, handlePublished)
-  app.all('/v1/published/:owner/:recording', handlePublished)
-  app.all('/v1/published/:owner/:recording/file-url', handlePublished)
 
   const handleOwner = async (c: { req: { raw: Request } }) => {
     const request = c.req.raw

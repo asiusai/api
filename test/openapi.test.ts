@@ -29,9 +29,10 @@ test('Storage server serves a valid OpenAPI 3.1 document at /openapi.json', asyn
   expect(Object.keys(doc.paths ?? {})).toContain('/health')
   expect(Object.keys(doc.paths ?? {})).toContain('/v1/config')
   expect(Object.keys(doc.paths ?? {})).toContain('/v1/{address}/recordings')
+  expect(Object.keys(doc.paths ?? {})).toContain('/v1/{address}/uploads/presign')
   expect(Object.keys(doc.paths ?? {})).toContain('/v1/{address}/downloads/presign')
   expect(Object.keys(doc.paths ?? {})).toContain('/v1/{address}/recordings/{recording}/publication')
-  expect(Object.keys(doc.paths ?? {})).toContain('/v1/published/{address}/{recording}')
+  expect(Object.keys(doc.paths ?? {})).not.toContain('/v1/published/{address}/{recording}')
 
   const handler = createStorageFetch({} as never, {})
   const res = await handler(new Request('https://storage.asius.ai/openapi.json'))

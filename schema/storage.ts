@@ -214,7 +214,11 @@ export type RecordingEntry = z.infer<typeof RecordingEntry>
 export const RecordingList = z.object({ recordings: RecordingEntry.array(), cursor: z.string().nullable() })
 export type RecordingList = z.infer<typeof RecordingList>
 /** `GET /v1/<owner>/recordings/<id>`: the entry and its stored summary (`encryptedSummary` or `summary`). */
-export const Recording = RecordingEntry.extend({ encryptedSummary: z.string().optional(), summary: RecordingSummary.optional() })
+// Plain files are published without a key. Encrypted files require their 256-bit file key.
+export const PublishedFileKey = z.object({ path: z.string().min(1).max(1024), checksumSha256: Base64UrlSha256, key: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional() }).strict()
+export type PublishedFileKey = z.infer<typeof PublishedFileKey>
+/** `GET /v1/<owner>/recordings/<id>`: summary + metadata; includes `keys` when served publicly. */
+export const Recording = RecordingEntry.extend({ encryptedSummary: z.string().optional(), summary: RecordingSummary.optional(), keys: PublishedFileKey.array().optional() })
 export type Recording = z.infer<typeof Recording>
 /** `GET /v1/<owner>/recordings/<id>/files?limit=1..100&cursor=` */
 export const RecordingFileList = z.object({ files: RecordingFile.array(), cursor: z.string().nullable() })
@@ -236,26 +240,12 @@ export const StorageStatus = z.object({
 })
 export type StorageStatus = z.infer<typeof StorageStatus>
 
-// Plain files are published without a key. Encrypted files require their 256-bit file key.
-export const PublishedFileKey = z.object({ path: z.string().min(1).max(1024), checksumSha256: Base64UrlSha256, key: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional() }).strict()
-export type PublishedFileKey = z.infer<typeof PublishedFileKey>
 /** `PUT /v1/<owner>/recordings/<id>/publication`. `files` includes the summary entry (`summaryPath`). */
 export const PublicationWrite = z.object({ enabled: z.boolean(), files: PublishedFileKey.array().max(MAX_RECORDING_FILES + 1) }).strict()
 export type PublicationWrite = z.infer<typeof PublicationWrite>
 /** `GET` and `PUT /v1/<owner>/recordings/<id>/publication` */
 export const PublicationStatus = z.object({ enabled: z.boolean(), fileCount: z.number().int().nonnegative(), canManage: z.boolean() })
 export type PublicationStatus = z.infer<typeof PublicationStatus>
-/** `GET /v1/published/<owner>/<id>`: the published snapshot. No signature. */
-export const PublishedRecording = z.object({
-  owner: Address,
-  recordingId: RecordingId,
-  encryptedSummary: z.string().optional(),
-  summary: RecordingSummary.optional(),
-  encryption: Encryption.optional(),
-  files: RecordingFile.array(),
-  keys: PublishedFileKey.array(),
-})
-export type PublishedRecording = z.infer<typeof PublishedRecording>
 
 /** `GET /v1/config` */
 export const StorageConfig = z.object({ sharingPublicKey: Address.optional(), sharingStoragePublicKey: z.string().regex(/^[A-Za-z0-9_-]{1622}$/).optional() })

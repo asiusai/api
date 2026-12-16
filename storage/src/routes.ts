@@ -12,7 +12,6 @@ import {
   PreservationWrite,
   PublicationStatus,
   PublicationWrite,
-  PublishedRecording,
   Recording,
   RecordingFileList,
   RecordingId,
@@ -64,29 +63,6 @@ export const storageRoutes = {
     responses: { 200: jsonContent(StorageConfig, 'Public storage configuration'), ...errorResponses(429, 503) },
   }),
 
-  getPublished: createRoute({
-    method: 'get',
-    path: '/v1/published/{address}/{recording}',
-    tags: ['Public sharing'],
-    summary: 'Read a published recording',
-    description: 'Returns the published snapshot, summary, file metadata, and per-file decryption keys (for encrypted recordings) of a publicly shared recording. No signature required.',
-    request: { params: RecordingParams },
-    responses: { 200: jsonContent(PublishedRecording, 'Published recording snapshot'), ...errorResponses(400, 404, 429, 503) },
-  }),
-
-  getPublishedFileUrl: createRoute({
-    method: 'get',
-    path: '/v1/published/{address}/{recording}/file-url',
-    tags: ['Public sharing'],
-    summary: 'Get download URL for a published file',
-    description: 'Issues a short-lived presigned GET URL for one file in a published recording. No signature required.',
-    request: {
-      params: RecordingParams,
-      query: z.object({ path: z.string().min(1).describe('Object path of the file (`recordings/<id>/files/<file>`)') }),
-    },
-    responses: { 200: jsonContent(PresignedUrl, 'Presigned download URL'), ...errorResponses(400, 404, 429, 503) },
-  }),
-
   getAccess: createRoute({
     method: 'get',
     path: '/v1/{address}/access',
@@ -125,7 +101,7 @@ export const storageRoutes = {
 
   presignUpload: createRoute({
     method: 'post',
-    path: '/v1/{address}/uploads',
+    path: '/v1/{address}/uploads/presign',
     tags: ['Transfers'],
     summary: 'Request upload URL',
     description: 'Reserves quota and returns a presigned PUT URL for a recording file, or `{ uploaded: true }` when an identical checksum is already stored.',
@@ -159,7 +135,7 @@ export const storageRoutes = {
     path: '/v1/{address}/downloads/presign',
     tags: ['Transfers'],
     summary: 'Request download URLs',
-    description: 'Issues short-lived presigned GET URLs for up to 100 stored recording files.',
+    description: 'Issues short-lived presigned GET URLs for up to 100 stored recording files. Authorized callers can presign any file owned by the device; unsigned or non-member callers can presign files in published recordings.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: {
       params: AddressParam,
@@ -184,7 +160,7 @@ export const storageRoutes = {
     path: '/v1/{address}/recordings/{recording}',
     tags: ['Recordings'],
     summary: 'Get recording summary',
-    description: 'Returns metadata and the stored summary (`encryptedSummary` or plain `summary`) for one recording.',
+    description: 'Returns metadata and the stored summary (`encryptedSummary` or plain `summary`) for one recording. Works without authorization (or for signed-in non-members) when the recording is published, including per-file `keys` for decryption.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: RecordingParams },
     responses: { 200: jsonContent(Recording, 'Recording metadata and summary'), ...errorResponses(400, 401, 403, 404, 429, 503) },
@@ -223,7 +199,7 @@ export const storageRoutes = {
     path: '/v1/{address}/recordings/{recording}/files',
     tags: ['Recordings'],
     summary: 'List recording files',
-    description: 'Lists uploaded files belonging to a recording with sizes, checksums, and encryption state.',
+    description: 'Lists uploaded files belonging to a recording with sizes, checksums, and encryption state. Works without authorization (or for signed-in non-members) when the recording is published.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: { params: RecordingParams, query: PageQuery },
     responses: { 200: jsonContent(RecordingFileList, 'Page of stored files'), ...errorResponses(400, 401, 403, 404, 429, 503) },

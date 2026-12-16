@@ -22,7 +22,7 @@ async function setup(options: Parameters<typeof createStorageFetch>[1] = {}) {
   const base = `/v1/${owner.publicKey}`
   const upload = async (path: string, bytes: Uint8Array, extra: Record<string, unknown> = { encryption: 'none' }) => {
     const checksumSha256 = await sha256Base64Url(bytes)
-    const reserved = await call('POST', `${base}/uploads`, { path, contentLength: bytes.length, plaintextLength: bytes.length, checksumSha256, ...extra })
+    const reserved = await call('POST', `${base}/uploads/presign`, { path, contentLength: bytes.length, plaintextLength: bytes.length, checksumSha256, ...extra })
     if (!reserved.ok) return reserved
     const signed = await reserved.json()
     const put = await handle(new Request(signed.url, { method: 'PUT', headers: { ...signed.headers, 'content-length': String(bytes.length) }, body: bytes as BodyInit }))
@@ -53,11 +53,11 @@ test('plain recordings: program IDs and file paths, readable summaries, publicat
 
     const path = `recordings/${id}/files/0/log.bin`
     const bytes = new TextEncoder().encode('plain log')
-    expect(await code(await s.call('POST', `${s.base}/uploads`, { path: `recordings/${id}/files/a/b/c/d/e`, contentLength: 1, plaintextLength: 1, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('bad_request')
-    expect(await code(await s.call('POST', `${s.base}/uploads`, { path: `recordings/${id}/files/.hidden`, contentLength: 1, plaintextLength: 1, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('bad_request')
-    expect(await code(await s.call('POST', `${s.base}/uploads`, { path: `recordings/unclaimed/files/x`, contentLength: 1, plaintextLength: 1, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('conflict')
-    expect(await code(await s.call('POST', `${s.base}/uploads`, { path, contentLength: bytes.length + 1, plaintextLength: bytes.length, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('bad_request')
-    expect(await code(await s.call('POST', `${s.base}/uploads`, { path, contentLength: 64, plaintextLength: bytes.length, checksumSha256: 'A'.repeat(43) }))).toBe('encryption_mismatch')
+    expect(await code(await s.call('POST', `${s.base}/uploads/presign`, { path: `recordings/${id}/files/a/b/c/d/e`, contentLength: 1, plaintextLength: 1, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('bad_request')
+    expect(await code(await s.call('POST', `${s.base}/uploads/presign`, { path: `recordings/${id}/files/.hidden`, contentLength: 1, plaintextLength: 1, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('bad_request')
+    expect(await code(await s.call('POST', `${s.base}/uploads/presign`, { path: `recordings/unclaimed/files/x`, contentLength: 1, plaintextLength: 1, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('conflict')
+    expect(await code(await s.call('POST', `${s.base}/uploads/presign`, { path, contentLength: bytes.length + 1, plaintextLength: bytes.length, checksumSha256: 'A'.repeat(43), encryption: 'none' }))).toBe('bad_request')
+    expect(await code(await s.call('POST', `${s.base}/uploads/presign`, { path, contentLength: 64, plaintextLength: bytes.length, checksumSha256: 'A'.repeat(43) }))).toBe('encryption_mismatch')
     expect((await s.upload(path, bytes)).status).toBe(200)
     const checksumSha256 = await sha256Base64Url(bytes)
     const files = (await (await s.call('GET', `${recording}/files?limit=10`)).json()) as { files: unknown[]; cursor: string | null }
@@ -67,10 +67,18 @@ test('plain recordings: program IDs and file paths, readable summaries, publicat
     const publication = `${recording}/publication`
     expect(await code(await s.call('PUT', publication, { enabled: true, files: [summaryKey, { path, checksumSha256, key: toBase64Url(new Uint8Array(32)) }] }))).toBe('bad_request')
     expect(await (await s.call('PUT', publication, { enabled: true, files: [summaryKey, { path, checksumSha256 }] })).json()).toEqual({ enabled: true, fileCount: 1, canManage: true })
-    const published = await (await s.handle(new Request(`${ORIGIN}/v1/published/${s.owner.publicKey}/${id}`))).json()
+    const published = await (await s.handle(new Request(`${ORIGIN}${recording}`))).json()
     expect(published).toMatchObject({ recordingId: id, summary: testSummary(id), encryption: 'none', keys: [summaryKey, { path, checksumSha256 }] })
-    const fileUrl = await (await s.handle(new Request(`${ORIGIN}/v1/published/${s.owner.publicKey}/${id}/file-url?path=${encodeURIComponent(path)}`))).json()
-    expect(await (await s.handle(new Request(fileUrl.url))).text()).toBe('plain log')
+    const publishedFiles = await (await s.handle(new Request(`${ORIGIN}${recording}/files`))).json()
+    expect(publishedFiles).toMatchObject({ files: [{ path, checksumSha256 }], cursor: null })
+    const downloadBody = JSON.stringify({ paths: [path] })
+    const downloadRes = await (await s.handle(new Request(`${ORIGIN}${s.base}/downloads/presign`, { method: 'POST', body: downloadBody, headers: { 'content-type': 'application/json', 'content-length': String(downloadBody.length) } }))).json()
+    expect(await (await s.handle(new Request(downloadRes.urls[0].url))).text()).toBe('plain log')
+    // A signed-in user from another account can also read and download published recordings.
+    const outsider = await testIdentity()
+    expect(await (await s.call('GET', recording, undefined, outsider)).json()).toMatchObject({ recordingId: id, keys: [summaryKey, { path, checksumSha256 }] })
+    expect(await (await s.call('GET', `${recording}/files`, undefined, outsider)).json()).toMatchObject({ files: [{ path, checksumSha256 }], cursor: null })
+    expect((await s.call('POST', `${s.base}/downloads/presign`, { paths: [path] }, outsider)).status).toBe(200)
   } finally {
     await s.cleanup()
   }
@@ -133,7 +141,7 @@ test('request signatures: audience, body, clock window, replay, identity, and re
 test('rate limits answer rate_limited with retry-after, and internal errors never leak their text', async () => {
   const s = await setup({ publishedLimiter: memoryLimiter(1), replay: memoryReplayGuard() })
   try {
-    const url = `${ORIGIN}/v1/published/${s.owner.publicKey}/none`
+    const url = `${ORIGIN}/v1/${s.owner.publicKey}/recordings/none`
     expect(await code(await s.handle(new Request(url)))).toBe('not_found')
     const limited = await s.handle(new Request(url))
     expect(limited.status).toBe(429)

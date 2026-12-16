@@ -95,9 +95,10 @@ export class UsageStore {
 
   private async load(): Promise<{ state: Usage; etag: string }> {
     const saved = await this.storage.getTextVersion(usagePath(this.owner))
-    if (saved) return { state: JSON.parse(saved.text) as Usage, etag: saved.etag }
-    const state: Usage = { v: 2, objects: {}, recordings: {} }
-    // Bootstrap existing namespaces once. Start their retention period at adoption,
+    const existing = saved ? (JSON.parse(saved.text) as Partial<Usage>) : undefined
+    if (saved && existing?.v === 2 && existing.objects && existing.recordings) return { state: existing as Usage, etag: saved.etag }
+    const state: Usage = { v: 2, objects: {}, recordings: {}, ...(existing?.policy ? { policy: existing.policy } : {}) }
+    // Bootstrap existing namespaces once (also replaces retired v1 indexes). Start their retention period at adoption,
     // since an overwritten encrypted summary cannot establish its original upload date.
     for (const object of await this.storage.list(`${this.owner}/recordings/`)) {
       const path = object.key.slice(this.owner.length + 1)
@@ -108,7 +109,7 @@ export class UsageStore {
         state.recordings[id] = { createdAt: this.now(), preserved: false, deleted: info?.metadata?.deleted === 'true' }
       }
     }
-    if (!(await this.storage.putTextIfMatch(usagePath(this.owner), JSON.stringify(state), undefined))) return this.load()
+    if (!(await this.storage.putTextIfMatch(usagePath(this.owner), JSON.stringify(state), saved?.etag))) return this.load()
     return this.load()
   }
 
@@ -162,7 +163,8 @@ export class UsageStore {
   /** Usage and recordings for operators. Reads the index only and never creates it. */
   async inspect(): Promise<UsageReport & { recordings: UsageRecording[]; pending: UsagePending[]; indexBytes: number | null }> {
     const saved = await this.storage.getText(usagePath(this.owner))
-    const state: Usage = saved ? JSON.parse(saved) : { v: 2, objects: {}, recordings: {} }
+    const parsed = saved ? (JSON.parse(saved) as Partial<Usage>) : undefined
+    const state: Usage = parsed?.v === 2 && parsed.objects && parsed.recordings ? (parsed as Usage) : { v: 2, objects: {}, recordings: {}, ...(parsed?.policy ? { policy: parsed.policy } : {}) }
     type Group = { objects: AccountedObject[]; files: number; fileBytes: Record<string, number>; summaryBytes: number; publicationBytes: number }
     const grouped = new Map<string, Group>()
     for (const [path, object] of Object.entries(state.objects)) {

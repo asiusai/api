@@ -63,3 +63,28 @@ export function verifyDeviceCertificate(certificate: string, keys: Map<string, U
     return null
   }
 }
+
+export type DeviceCertificateCheck =
+  | { ok: true; serial: string; kid: string }
+  | { ok: false; code: 'factory_certificate_required' | 'factory_certificate_invalid' | 'factory_certificate_mismatch'; message: string }
+
+let cachedSetting: string | undefined
+let cachedKeys = new Map<string, Uint8Array>()
+
+/**
+ * Registration check: the certificate must come from a factory key in `FACTORY_PUBLIC_KEYS` and name the registering device.
+ * Error codes: `factory_certificate_required` (missing), `factory_certificate_invalid` (bad format, unknown key, bad signature),
+ * `factory_certificate_mismatch` (another device).
+ */
+export function checkDeviceCertificate(certificate: unknown, device: string, setting: string | undefined): DeviceCertificateCheck {
+  if (typeof certificate !== 'string' || !certificate)
+    return { ok: false, code: 'factory_certificate_required', message: 'This device has no factory certificate. Contact Asius support.' }
+  if (setting !== cachedSetting) {
+    cachedKeys = factoryPublicKeys(setting)
+    cachedSetting = setting
+  }
+  const payload = verifyDeviceCertificate(certificate, cachedKeys)
+  if (!payload) return { ok: false, code: 'factory_certificate_invalid', message: 'The factory certificate of this device is not valid. Contact Asius support.' }
+  if (payload.device !== device) return { ok: false, code: 'factory_certificate_mismatch', message: 'The factory certificate belongs to another device. Contact Asius support.' }
+  return { ok: true, serial: payload.serial, kid: payload.kid }
+}

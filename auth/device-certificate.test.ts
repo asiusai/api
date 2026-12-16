@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { toBase64Url } from './crypto.ts'
-import { deviceCertificateMessage, factoryKeyId, factoryPublicKeys, verifyDeviceCertificate } from './device-certificate.ts'
+import { checkDeviceCertificate, deviceCertificateMessage, factoryKeyId, factoryPublicKeys, verifyDeviceCertificate } from './device-certificate.ts'
 import { ml_dsa65 } from './pqc.ts'
 
 const factory = ml_dsa65.keygen(new Uint8Array(32).fill(7))
@@ -35,5 +35,16 @@ describe('device certificate', () => {
   })
   test('rejects without configured keys', () => {
     expect(verifyDeviceCertificate(issue(payload), factoryPublicKeys(''))).toBeNull()
+  })
+})
+
+describe('registration check', () => {
+  const setting = btoa(String.fromCharCode(...factory.publicKey))
+  test('codes for missing, invalid, and another device', () => {
+    expect(checkDeviceCertificate(undefined, device, setting)).toMatchObject({ ok: false, code: 'factory_certificate_required' })
+    expect(checkDeviceCertificate('x.y', device, setting)).toMatchObject({ ok: false, code: 'factory_certificate_invalid' })
+    expect(checkDeviceCertificate(issue(payload), device, '')).toMatchObject({ ok: false, code: 'factory_certificate_invalid' })
+    expect(checkDeviceCertificate(issue(payload), '8Mem4J9tW2tCorYy3rRzUCehCEMoVD9e8sXhYp1xKcgE', setting)).toMatchObject({ ok: false, code: 'factory_certificate_mismatch' })
+    expect(checkDeviceCertificate(issue(payload), device, setting)).toEqual({ ok: true, serial: '3615161049', kid: factoryKeyId(factory.publicKey) })
   })
 })

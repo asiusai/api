@@ -3,7 +3,7 @@ import worker from '../src/worker.ts'
 import { storageOrigin } from '../src/registration.ts'
 import { deviceRecord, REGISTRATION_TERMS, registryShard } from '../../auth/registration.ts'
 import { signedRequest, testIdentity, type TestIdentity } from '../../test/identity.ts'
-import { issueTestCertificate, testEnv } from './env.ts'
+import { testEnv } from './env.ts'
 
 const API = 'https://api.asius.ai'
 
@@ -14,13 +14,13 @@ function setup() {
     return worker.fetch(request, env)
   }
   const register = async (device: TestIdentity, ip = '192.0.2.1', body?: unknown, signer = device) =>
-    call(await signedRequest(signer, `${API}/v1/devices/${device.publicKey}/registration`, 'POST', body ?? { terms: REGISTRATION_TERMS, factoryCertificate: issueTestCertificate(device.publicKey) }), ip)
+    call(await signedRequest(signer, `${API}/v1/devices/${device.publicKey}/registration`, 'POST', body ?? { terms: REGISTRATION_TERMS }), ip)
   const status = async (device: TestIdentity) => (await call(new Request(`${API}/v1/devices/${device.publicKey}/registration`))).json()
   return { env, registry, call, register, status }
 }
 const code = async (response: Response) => ((await response.json()) as { error: { code: string } }).error.code
 
-test('a device registers itself with its signature and factory certificate; retries are idempotent', async () => {
+test('a device registers itself with its signature; retries are idempotent', async () => {
   const s = setup()
   const device = await testIdentity()
   expect(await s.status(device)).toEqual({ registered: false })
@@ -32,24 +32,16 @@ test('a device registers itself with its signature and factory certificate; retr
   expect([again.status, await again.json()]).toEqual([200, { registered: true, created: false }])
   // The record lives in the device's shard, not in the retired single object.
   expect(s.registry.objects.has(`devices:${registryShard(device.publicKey)}`)).toBe(true)
-  expect(await deviceRecord(s.env.REGISTRY, device.publicKey)).toMatchObject({ terms: REGISTRATION_TERMS, serial: '3615161049', storage: null })
+  expect(await deviceRecord(s.env.REGISTRY, device.publicKey)).toMatchObject({ terms: REGISTRATION_TERMS, storage: null })
 })
 
-test('registration refuses other signers, other terms, unknown fields, and missing/invalid/mismatched certificates', async () => {
+test('registration refuses other signers, other terms, and unknown fields', async () => {
   const s = setup()
   const device = await testIdentity()
   const other = await testIdentity()
   expect(await code(await s.register(device, undefined, undefined, other))).toBe('forbidden')
-  expect(await code(await s.register(device, undefined, { terms: '2020-01-01', factoryCertificate: issueTestCertificate(device.publicKey) }))).toBe('bad_request')
-  expect(await code(await s.register(device, undefined, { terms: REGISTRATION_TERMS, factoryCertificate: issueTestCertificate(device.publicKey), serial: '1' }))).toBe('bad_request')
-  const missing = await s.register(device, undefined, { terms: REGISTRATION_TERMS })
-  expect([missing.status, await code(missing)]).toEqual([403, 'factory_certificate_required'])
-  const nullCert = await s.register(device, undefined, { terms: REGISTRATION_TERMS, factoryCertificate: null })
-  expect([nullCert.status, await code(nullCert)]).toEqual([403, 'factory_certificate_required'])
-  const invalid = await s.register(device, undefined, { terms: REGISTRATION_TERMS, factoryCertificate: 'x.y' })
-  expect([invalid.status, await code(invalid)]).toEqual([403, 'factory_certificate_invalid'])
-  const mismatch = await s.register(device, undefined, { terms: REGISTRATION_TERMS, factoryCertificate: issueTestCertificate(other.publicKey) })
-  expect([mismatch.status, await code(mismatch)]).toEqual([403, 'factory_certificate_mismatch'])
+  expect(await code(await s.register(device, undefined, { terms: '2020-01-01' }))).toBe('bad_request')
+  expect(await code(await s.register(device, undefined, { terms: REGISTRATION_TERMS, serial: '1' }))).toBe('bad_request')
   const unsigned = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/registration`, { method: 'POST', body: '{}' }))
   expect([unsigned.status, await code(unsigned)]).toEqual([401, 'unauthorized'])
   expect(unsigned.headers.get('x-request-id')).toBeTruthy()
@@ -102,9 +94,9 @@ test('removed and unknown routes answer not_found in the one error shape, CORS w
   expect(await (await s.call(new Request(`${API}/v1/registration/config`))).json()).toEqual({ configured: true, terms: REGISTRATION_TERMS, termsUrl: 'https://asius.ai/terms-of-service' })
 })
 
-test('the relay refuses unregistered devices with registration_required', async () => {
+test('the relay allows unregistered devices (rate-limited and key-authenticated without registration)', async () => {
   const s = setup()
   const device = await testIdentity()
   const response = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${device.publicKey}`, { headers: { upgrade: 'websocket' } }))
-  expect([response.status, await code(response)]).toEqual([403, 'registration_required'])
+  expect(response.status).not.toBe(403)
 })

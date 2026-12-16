@@ -40,7 +40,7 @@ flowchart LR
 | `GET /v1/handoff/<room>/<identity>` | Short-lived WebSocket room for pairing a new app. |
 | `GET /v1/registration/config` | Registration terms and configuration status. |
 | `GET /v1/devices/<address>/registration` | Registration state of a device. |
-| `POST /v1/devices/<address>/registration` | Register a device with a device-signed request and factory certificate. |
+| `POST /v1/devices/<address>/registration` | Register a device with a device-signed request and accepted terms version. |
 | `GET`, `PUT /v1/devices/<address>/storage` | Read or set the storage server of a device. `PUT` needs a device signature. |
 | `POST /v1/turn/credentials` | Issue short-lived TURN credentials for live video. |
 | `GET /v1/gnss/ubx-mga-gps-eph` | Current GPS ephemerides as 76-byte UBX-MGA-GPS-EPH messages (`application/vnd.u-blox.ubx`), from public [BKG](https://igs.bkg.bund.de/) data. Needs no signature. |
@@ -111,7 +111,6 @@ The [API Wrangler file](api/wrangler.jsonc) sets these values for production.
 | `MAPBOX_API_TOKEN` | Secret | Authenticates navigation and map requests. |
 | `CLOUDFLARE_TURN_KEY_ID` | Public | Identifies the TURN key. |
 | `TURN_CREDENTIAL_TTL_SECONDS` | Public | TURN credential lifetime in seconds. |
-| `FACTORY_PUBLIC_KEYS` | Public | Comma-separated base64 ML-DSA-65 public keys that verify factory device certificates. |
 
 Production reads secrets from Cloudflare Secrets Store. For local development, create each secret once. Wrangler prompts for the value.
 

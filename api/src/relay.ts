@@ -1,7 +1,6 @@
 import type { DurableObjectNamespace, DurableObjectState, WebSocket as Socket } from '@cloudflare/workers-types'
 import { errorResponse } from '../../auth/errors.ts'
 import { verifyRelayChallenge } from '../../auth/relay-auth.ts'
-import { requireRegistered } from '../../auth/registration.ts'
 import { isAddress } from '../../schema/address.ts'
 import type { RateLimiter } from './ip-limit.ts'
 
@@ -54,7 +53,6 @@ export async function relayRequest(request: Request, env: RelayEnv) {
   } catch {
     return errorResponse('unavailable', 'Rate limits are unavailable. Please retry.', { retryAfter: 5 })
   }
-  if (!handoff) await requireRegistered(env.REGISTRY, match[1])
   return (await env.PEERS.get(env.PEERS.idFromName(handoff ? `handoff:${match[1]}` : match[1])).fetch('https://room/connect', {
     headers: { Upgrade: 'websocket', 'X-Room': match[1], 'X-Identity': match[2], ...(handoff ? { 'X-Handoff': '1' } : {}) },
   })) as unknown as Response

@@ -1,19 +1,7 @@
 import type { DurableObjectNamespace, DurableObjectState } from '@cloudflare/workers-types'
 import { DeviceRegistry } from '../src/registration.ts'
 import { RequestNonces } from '../../auth/replay.ts'
-import { toBase64Url } from '../../auth/crypto.ts'
-import { deviceCertificateMessage, factoryKeyId } from '../../auth/device-certificate.ts'
-import { ml_dsa65 } from '../../auth/pqc.ts'
 import type { Env } from '../src/env.ts'
-
-const testFactoryKey = ml_dsa65.keygen(new Uint8Array(32).fill(7))
-export const TEST_FACTORY_PUBLIC_KEY = btoa(String.fromCharCode(...testFactoryKey.publicKey))
-
-/** Signs a v1 factory device certificate with the test factory key. */
-export function issueTestCertificate(device: string, serial = '3615161049') {
-  const segment = toBase64Url(JSON.stringify({ type: 'asius-device-certificate', v: 1, kid: factoryKeyId(testFactoryKey.publicKey), device, serial, iat: 1_800_000_000 }))
-  return `${segment}.${toBase64Url(ml_dsa65.sign(deviceCertificateMessage(segment), testFactoryKey.secretKey))}`
-}
 
 /** In-memory Durable Object storage. Requests to one object run one at a time, like the input gate. */
 export function memoryStorage() {
@@ -67,7 +55,6 @@ const allow = { limit: async () => ({ success: true }) }
 /** A test environment with in-memory registry and nonce objects and open rate limits. */
 export function testEnv(overrides: Partial<Env> = {}) {
   const env = {
-    FACTORY_PUBLIC_KEYS: TEST_FACTORY_PUBLIC_KEY,
     REGISTRATION_LIMITER: allow,
     STORAGE_HOME_LIMITER: allow,
     DEVICE_READ_LIMITER: allow,

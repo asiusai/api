@@ -4,7 +4,6 @@ import { DeviceRegistration, RegistrationConfig, RegistrationRequest, StorageHom
 import { errorResponse, fail } from '../../auth/errors.ts'
 import { type DeviceRecord, REGISTRATION_REQUIRED, REGISTRATION_TERMS, REGISTRATION_TERMS_URL, registryFetch, registryShard } from '../../auth/registration.ts'
 import { verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
-import { checkDeviceCertificate } from '../../auth/device-certificate.ts'
 import { readLimitedBody } from './body.ts'
 import type { RateLimiter } from './ip-limit.ts'
 
@@ -13,7 +12,6 @@ export type RegistrationEnv = {
   REGISTRATION_LIMITER: RateLimiter
   STORAGE_HOME_LIMITER: RateLimiter
   DEVICE_READ_LIMITER: RateLimiter
-  FACTORY_PUBLIC_KEYS?: string
 }
 const LEGACY_OBJECT = 'devices'
 type RegisteredDevice = { registeredAt: number; terms: string; serial?: string; storage?: string; storageIssuedAt?: number }
@@ -125,7 +123,7 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   const url = new URL(request.url)
   if (url.pathname === '/v1/registration/config') {
     if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
-    return Response.json(RegistrationConfig.parse({ configured: Boolean(env.FACTORY_PUBLIC_KEYS?.trim()), terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
+    return Response.json(RegistrationConfig.parse({ configured: true, terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
   }
   const [, device, resource] = DEVICE_PATH.exec(url.pathname) ?? []
   if (!device) return errorResponse('not_found', 'Not found')
@@ -164,11 +162,7 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   const status = await shardFetch(env, 'device', device)
   if (!status.ok) return forward(status)
   if ((await json<{ registered: boolean }>(status)).registered) return Response.json(DeviceRegistration.parse({ registered: true, created: false }))
-  if (!env.FACTORY_PUBLIC_KEYS?.trim()) return errorResponse('unavailable', 'Device registration is not configured')
-  // Every new device registration requires a valid factory certificate bound to its address.
-  const certificate = checkDeviceCertificate(registration.data.factoryCertificate, device, env.FACTORY_PUBLIC_KEYS)
-  if (!certificate.ok) return errorResponse(certificate.code, certificate.message)
-  const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms, serial: certificate.serial }) })
+  const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms }) })
   if (!created.ok) return forward(created)
   const result = await json<{ created: boolean }>(created)
   return Response.json(DeviceRegistration.parse({ registered: true, created: result.created }), { status: result.created ? 201 : 200 })

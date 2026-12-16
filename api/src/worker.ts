@@ -72,7 +72,7 @@ const registrationConfigRoute = createRoute({
   path: '/v1/registration/config',
   tags: ['Registration'],
   summary: 'Registration configuration',
-  description: 'Returns whether factory certificate verification is configured and the current Asius terms version and URL.',
+  description: 'Returns whether registration is enabled and the current Asius terms version and URL.',
   responses: { 200: jsonContent(RegistrationConfig, 'Registration configuration') },
 })
 
@@ -91,7 +91,7 @@ const postRegistrationRoute = createRoute({
   path: '/v1/devices/{address}/registration',
   tags: ['Registration'],
   summary: 'Register a device',
-  description: 'Registers a device using a device-signed request carrying its factory ML-DSA-65 certificate and accepted terms version. Idempotent on retry.',
+  description: 'Registers a device using a device-signed request with the accepted terms version. Idempotent on retry.',
   security: ASIUS_SIGNATURE_SECURITY,
   request: {
     params: AddressParam,

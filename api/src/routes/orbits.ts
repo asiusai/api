@@ -1,5 +1,7 @@
 import { checkIpLimit } from '../ip-limit.ts'
 import type { Env } from '../env.ts'
+import { errorResponse } from '../../../auth/errors.ts'
+import { GNSS_EPHEMERIS_CONTENT_TYPE, GNSS_EPHEMERIS_PATH, UBX_MGA_GPS_EPH_BYTES } from '../../../schema/api.ts'
 
 // GPS orbits for u-blox receivers, from the public IGS broadcast files of BKG. The files change about every 15 minutes.
 const SOURCE = 'https://igs.bkg.bund.de/root_ftp/IGS/BRDC'
@@ -160,30 +162,30 @@ export async function loadOrbits(now = Date.now(), fetcher: typeof fetch = fetch
     .map(orbitMessage)
     .filter((message) => message !== undefined)
   if (messages.length < MIN_SATELLITES) throw new Error('Too few current orbits')
-  const result = new Uint8Array(messages.length * 76)
+  const result = new Uint8Array(messages.length * UBX_MGA_GPS_EPH_BYTES)
   messages.forEach((message, index) => {
-    result.set(message, index * 76)
+    result.set(message, index * UBX_MGA_GPS_EPH_BYTES)
   })
   return result
 }
 
 /** Public data without a device identity, so the service does not learn which device starts. */
-export async function orbitsRequest(request: Request, env: Env, load: () => Promise<Uint8Array> = loadOrbits) {
-  if (request.method !== 'GET') return Response.json({ error: 'Method not allowed' }, { status: 405, headers: { allow: 'GET, OPTIONS' } })
-  const limited = await checkIpLimit(request, env.NAV_RATE_LIMITER, 'orbits')
-  if (limited) return Response.json({ error: 'Orbit service is busy' }, { status: limited, headers: { 'retry-after': '60' } })
+export async function orbitsRequest(request: Request, env: Pick<Env, 'GNSS_RATE_LIMITER'>, load: () => Promise<Uint8Array> = loadOrbits) {
+  if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
+  const limited = await checkIpLimit(request, env.GNSS_RATE_LIMITER, 'gnss')
+  if (limited) return limited
 
   const cache = (globalThis.caches as unknown as { default?: Cache } | undefined)?.default
-  const key = new URL('/v1/gnss/orbits', request.url).href
+  const key = new URL(GNSS_EPHEMERIS_PATH, request.url).href
   const cached = await cache?.match(key)
   if (cached) return cached
   let response: Response
   try {
-    response = new Response((await load()) as BodyInit, { headers: { 'content-type': 'application/octet-stream', 'cache-control': `public, max-age=${CACHE_SECONDS}` } })
+    response = new Response((await load()) as BodyInit, { headers: { 'content-type': GNSS_EPHEMERIS_CONTENT_TYPE, 'cache-control': `public, max-age=${CACHE_SECONDS}` } })
   } catch (error) {
-    console.error(error)
+    console.error(error instanceof Error ? error.message : 'Orbits failed')
     // Cache failures briefly, so an outage does not send each device to the source.
-    response = Response.json({ error: 'Orbits are unavailable' }, { status: 503, headers: { 'cache-control': `public, max-age=${FAILURE_CACHE_SECONDS}`, 'retry-after': '600' } })
+    response = errorResponse('unavailable', 'Orbits are unavailable', { retryAfter: 600 }, { 'cache-control': `public, max-age=${FAILURE_CACHE_SECONDS}` })
   }
   await cache?.put(key, response.clone())
   return response

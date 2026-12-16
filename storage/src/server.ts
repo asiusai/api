@@ -1,574 +1,449 @@
-import z from 'zod'
-import { summaryPath, storedRoute, writeSummary, requireClaim, storedFile, claim, isPlainClaim, summaryFields } from './route-store.ts'
-import { fromBase64Url, parseJSON } from '../../auth/helpers.ts'
-import { accessAllowsReader, accessAllowsPublication, sha256Base64Url, verifyCanonical, verifyAccessDocument } from './crypto.ts'
+import { fail, toErrorResponse, withRequestId } from '../../auth/errors.ts'
+import { memoryReplayGuard, verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
+import { isAddress } from '../../schema/address.ts'
 import {
   AccessDocument,
-  Address,
   CompleteUploadRequest,
-  DATA_AUTH_SCHEME,
-  DataServiceConfig,
-  DataRequestProof,
-  ErrorResponse,
+  DEFAULT_PRESIGN_EXPIRES_SECONDS,
+  DownloadRequest,
+  MAX_FILE_BYTES,
+  MAX_PRESIGN_EXPIRES_SECONDS,
+  MAX_RECORDING_FILES,
   MAX_REQUEST_BODY_BYTES,
   NO_ENCRYPTION,
-  PresignDownloadBatchRequest,
-  PresignDownloadRequest,
+  parseFilePath,
   PresignUploadRequest,
-  RouteId,
-  RoutePublication,
-  SummaryWrite,
-} from './schema.ts'
-import { StorageDriver } from './storage.ts'
-import { UsageStore, type UsageOptions } from './usage-store.ts'
-import { DEVICE_STORAGE_BYTES } from './upload-policy.ts'
-import { DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS, PreservationWrite } from './schema.ts'
+  PreservationWrite,
+  PublicationWrite,
+  PublishedFileKey,
+  RecordingId,
+  StorageConfig,
+  summaryPath,
+  EncryptedSummaryWrite,
+  RecordingSummary,
+  type PublishedRecording,
+} from '../../schema/storage.ts'
+import { fromBase64Url } from '../../auth/crypto.ts'
+import { accessAllowsPublication, accessAllowsReader, sha256Base64Url, verifyAccessDocument } from './crypto.ts'
+import { claim, entryOf, filesKeyPrefix, indexPrefix, isPlain, recordingFromIndex, requireClaim, storedFile, storedRecording, summaryFields, summaryKey, writeSummary } from './recording-store.ts'
+import type { StorageDriver } from './storage.ts'
+import { publicationPath, UsageStore, type UsageOptions } from './usage-store.ts'
+import { z } from 'zod'
 
-const textDecoder = new TextDecoder()
-const textEncoder = new TextEncoder()
-
-type AuthenticatedRequest = {
-  identity: string
-  body: Uint8Array
-  json: unknown
-  pathWithQuery: string
-}
+/** Returns false when the key is over its limit. */
+export type Limiter = (key: string) => Promise<boolean>
 
 export type StorageFetchOptions = UsageOptions & {
   isRegistered?: (device: string) => Promise<boolean>
-  now?: () => number
   corsOrigin?: string
+  /** The public origin. It is the audience of request signatures and the base of upload and download URLs. */
   publicBaseUrl?: string
   sharingPublicKey?: string
   sharingStoragePublicKey?: string
+  replay?: ReplayGuard
+  /** Per client address, every request. */
+  ipLimiter?: Limiter
+  /** Per signing identity, every signed request. */
+  identityLimiter?: Limiter
+  /** Per client address, unsigned reads of published recordings. */
+  publishedLimiter?: Limiter
+  version?: string
 }
 
-const MAX_AUTH_AGE_SECONDS = 300
-const MAX_CLOCK_SKEW_SECONDS = 60
-
-const jsonResponse = (body: unknown, init: ResponseInit = {}) => Response.json(body, init)
-
-const textResponse = (body: string, init: ResponseInit = {}) => new Response(body, init)
-
-const errorResponse = (error: string, status = 400) => jsonResponse(ErrorResponse.parse({ error }), { status })
-
-export const accessObjectKey = (owner: string) => `${owner}/access.json`
-export const routePublicationKey = (owner: string, routeId: string) => `${owner}/routes/${normalizeRouteId(routeId)}/public.json`
-export const dataObjectKey = (owner: string, path: string) => `${owner}/${normalizeObjectPath(path)}`
-
-export const normalizeObjectPath = (path: string) => {
-  const decoded = path.trim()
-  if (!decoded || decoded.startsWith('/') || decoded.includes('\\')) throw new Error('invalid object path')
-  const parts = decoded.split('/')
-  if (parts.some((part) => !part || part === '.' || part === '..')) throw new Error('invalid object path')
-  return parts.join('/')
+/** A fixed one-minute window per key, for one process. */
+export function memoryLimiter(limit: number, now = () => Date.now()): Limiter {
+  const windows = new Map<string, { start: number; count: number }>()
+  return async (key) => {
+    const time = now()
+    if (windows.size > 50_000) for (const [name, window] of windows) if (time - window.start >= 60_000) windows.delete(name)
+    const window = windows.get(key)
+    if (!window || time - window.start >= 60_000) {
+      windows.set(key, { start: time, count: 1 })
+      return true
+    }
+    return ++window.count <= limit
+  }
 }
 
-export const normalizeRouteId = (routeId: string) => RouteId.parse(routeId.trim())
-
-const ROUTE_FILE_LIMITS: Record<string, number> = {
-  'qlog.zst': 32 * 1024 * 1024,
-  'rlog.zst': 128 * 1024 * 1024,
-  'qcamera.mp4': 32 * 1024 * 1024,
-  'fcamera.mp4': 128 * 1024 * 1024,
-  'dcamera.mp4': 128 * 1024 * 1024,
-  'ecamera.mp4': 128 * 1024 * 1024,
-}
+type Auth = { identity: string; json: unknown }
+const PUBLISHED_FILE_URL_SECONDS = 60
 const MIN_ENCRYPTED_BYTES = 36
 const MAX_STORED_OVERHEAD = 8 * 1024 * 1024
-// Every recorded MP4 starts with the signed 64 KiB index, also without CENC.
+// Every stored MP4 starts with the signed 64 KiB index, also without CENC.
 const MEDIA_INDEX_BYTES = 65536
 
+const json = (body: unknown, cache = 'no-store') => Response.json(body, { headers: { 'cache-control': cache } })
+export const accessObjectKey = (owner: string) => `${owner}/access.json`
+const parsed = <T>(schema: z.ZodType<T>, value: unknown, message: string): T => {
+  const result = schema.safeParse(value)
+  return result.success ? result.data : fail('bad_request', message)
+}
+const recordingId = (value: string) => parsed(RecordingId, value, 'Invalid recording ID')
+
 // Plain logs are the device file bytes. Plain MP4 files add only the signed index and can omit an incomplete tail.
-const validRecordingSize = (request: PresignUploadRequest, route: ReturnType<typeof parseRouteObjectPath>) => {
-  if (!request.plaintextLength || request.plaintextLength > route.maxPlaintextLength) return false
-  if (request.encryption !== NO_ENCRYPTION) return request.contentLength >= MIN_ENCRYPTED_BYTES && request.contentLength <= route.maxPlaintextLength + MAX_STORED_OVERHEAD
-  if (!route.name.endsWith('.mp4')) return request.contentLength === request.plaintextLength
+const validSize = (request: PresignUploadRequest, file: string) => {
+  if (request.plaintextLength > MAX_FILE_BYTES) return false
+  if (request.encryption !== NO_ENCRYPTION) return request.contentLength >= MIN_ENCRYPTED_BYTES && request.contentLength <= request.plaintextLength + MAX_STORED_OVERHEAD
+  if (!file.endsWith('.mp4')) return request.contentLength === request.plaintextLength
   return request.contentLength > MEDIA_INDEX_BYTES && request.contentLength <= request.plaintextLength + MEDIA_INDEX_BYTES
-}
-
-export const parseRouteObjectPath = (path: string) => {
-  const normalized = normalizeObjectPath(path)
-  const match = /^routes\/([0-9a-f]{8}--[0-9a-f]{10})\/(\d+)\/([^/]+)$/.exec(normalized)
-  if (!match) throw new Error('route objects must use routes/<route>/<segment>/<file>')
-  const routeId = normalizeRouteId(match[1])
-  const segment = Number(match[2])
-  if (!Number.isSafeInteger(segment) || segment < 0 || segment > 10_000) throw new Error('invalid route segment')
-  const name = match[3]
-  const maxPlaintextLength = ROUTE_FILE_LIMITS[name]
-  if (!maxPlaintextLength) throw new Error('unsupported route file')
-  return { path: normalized, routeId, segment, name, maxPlaintextLength }
-}
-
-const ownerFromPath = (pathname: string) => {
-  const match = /^\/v1\/([^/]+)(?:\/|$)/.exec(pathname)
-  return match?.[1]
-}
-
-const route = (pathname: string, owner: string) => pathname.slice(`/v1/${owner}`.length) || '/'
-
-const parseBodyJson = (body: Uint8Array) => {
-  if (!body.length) return undefined
-  return parseJSON(textDecoder.decode(body))
-}
-
-const assertOwner = (auth: AuthenticatedRequest, owner: string) => {
-  if (auth.identity !== owner) throw new Response('only owner can write this identity folder', { status: 403 })
-}
-
-const authorizationToken = (req: Request) => {
-  const header = req.headers.get('authorization')
-  if (!header) return undefined
-
-  const [scheme, token] = header.split(/\s+/, 2)
-  if (!token) return undefined
-  if (scheme.toLowerCase() !== DATA_AUTH_SCHEME.toLowerCase()) return undefined
-  return token
-}
-
-const getAccess = async (storage: StorageDriver, owner: string, auth: AuthenticatedRequest) => {
-  if (!(await canRead(storage, owner, auth.identity))) return errorResponse('not allowed to read this identity folder', 403)
-
-  const access = await loadAccess(storage, owner)
-  if (!access) return errorResponse('access document not found', 404)
-  return jsonResponse(access)
-}
-
-const authenticate = async (req: Request, body: Uint8Array, url: URL, now: number): Promise<AuthenticatedRequest | Response> => {
-  const token = authorizationToken(req)
-  if (!token) return errorResponse('missing authorization', 401)
-
-  if (token.length > 16384) return errorResponse('invalid authorization proof', 401)
-  let document: any
-  try {
-    document = JSON.parse(textDecoder.decode(fromBase64Url(token)))
-  } catch {
-    return errorResponse('invalid authorization proof', 401)
-  }
-  const verified = DataRequestProof.safeParse(document)
-  if (!verified.success || typeof document.signature !== 'string' || !(await verifyCanonical(verified.data, document.signature, verified.data.identity, verified.data.signingKey))) {
-    return errorResponse('invalid authorization signature', 401)
-  }
-  const nowSeconds = Math.floor(now / 1000)
-  if (verified.data.timestamp < nowSeconds - MAX_AUTH_AGE_SECONDS || verified.data.timestamp > nowSeconds + MAX_CLOCK_SKEW_SECONDS) {
-    return errorResponse('expired authorization proof', 401)
-  }
-
-  const pathWithQuery = `${url.pathname}${url.search}`
-  const bodyHash = await sha256Base64Url(body)
-  if (verified.data.method !== req.method) return errorResponse('authorization method mismatch', 401)
-  if (verified.data.path !== pathWithQuery) return errorResponse('authorization path mismatch', 401)
-  if (verified.data.bodyHash !== bodyHash) return errorResponse('authorization body hash mismatch', 401)
-
-  return {
-    identity: verified.data.identity,
-    body,
-    json: parseBodyJson(body),
-    pathWithQuery,
-  }
 }
 
 const loadAccess = async (storage: StorageDriver, owner: string) => {
   const text = await storage.getText(accessObjectKey(owner))
   if (!text) return undefined
-
-  const access = AccessDocument.safeParse(parseJSON(text))
-  if (!access.success) return undefined
-  if (!(await verifyAccessDocument(access.data))) return undefined
-
-  return access.data
+  try {
+    const access = AccessDocument.safeParse(JSON.parse(text))
+    return access.success && (await verifyAccessDocument(access.data)) ? access.data : undefined
+  } catch {
+    return undefined
+  }
 }
-
-const loadRoute = storedRoute
-
 const canRead = async (storage: StorageDriver, owner: string, identity: string) => {
   if (owner === identity) return true
   const access = await loadAccess(storage, owner)
   return access ? accessAllowsReader(access, identity) : false
 }
-
-const loadPublication = async (storage: StorageDriver, owner: string, routeId: string) => {
-  const text = await storage.getText(routePublicationKey(owner, routeId))
-  return text
-    ? RoutePublication.extend({ encryptedSummary: SummaryWrite.shape.encrypted.optional(), plainSummary: z.string().optional() }).parse(parseJSON(text))
-    : { enabled: false, files: [], encryptedSummary: undefined, plainSummary: undefined }
-}
-
-const canManagePublication = async (storage: StorageDriver, owner: string, identity: string) => {
+const canManage = async (storage: StorageDriver, owner: string, identity: string) => {
   if (identity === owner) return true
   const access = await loadAccess(storage, owner)
   return access ? accessAllowsPublication(access, identity) : false
 }
-
-const publicationFileCount = (files: { path: string }[]) => files.filter((file) => file.path.startsWith('routes/')).length
-
-const putRoutePublication = async (storage: StorageDriver, owner: string, routeId: string, auth: AuthenticatedRequest, usage: UsageStore) => {
-  if (!(await canManagePublication(storage, owner, auth.identity))) return errorResponse('only device owners can change route visibility', 403)
-  await requireClaim(storage, owner, routeId)
-  const publication = RoutePublication.parse(auth.json)
-  const record = await loadRoute(storage, owner, routeId)
-  if (!record) return errorResponse('route not found', 404)
-  if (publication.enabled && !publication.files.length) return errorResponse('upload route files before publishing', 400)
-  if (publication.enabled && !publication.files.some((file) => file.path === summaryPath(routeId))) return errorResponse('include the route summary key', 400)
-  const plainRoute = record.encryption === NO_ENCRYPTION
-  const summaryBytes = plainRoute ? textEncoder.encode(record.plainSummary ?? '') : fromBase64Url(record.encryptedSummary ?? '')
-  for (const entry of publication.files) {
-    const isSummary = entry.path === summaryPath(routeId)
-    const file = record.files.find((file) => file.path === entry.path && file.uploadedAt && file.checksumSha256 === entry.checksumSha256)
-    // RoutePublication validates 256-bit file keys for both CENC video and GCM objects.
-    if (isSummary ? entry.checksumSha256 !== (await sha256Base64Url(summaryBytes)) : !file) return errorResponse('publication contains an invalid route file', 400)
-    // Plain files are published without keys. Encrypted files always require their file key.
-    const plainFile = isSummary ? plainRoute : file?.encryption === NO_ENCRYPTION
-    if (plainFile !== (entry.key === undefined)) return errorResponse('publication keys do not match file encryption', 400)
-  }
-  const summary = plainRoute ? { plainSummary: record.plainSummary } : { encryptedSummary: record.encryptedSummary }
-  const value = publication.enabled ? { ...publication, ...summary } : { enabled: false, files: [] }
-  const key = routePublicationKey(owner, routeId)
-  await usage.recover(key.slice(owner.length + 1))
-  const previous = await storage.head(key)
-  if (!(await usage.writeText(key.slice(owner.length + 1), JSON.stringify(value), previous?.etag, {}, routeId))) return errorResponse('Publication changed. Please retry.', 409)
-  return jsonResponse({ enabled: value.enabled, fileCount: publicationFileCount(value.files) }, { headers: { 'Cache-Control': 'no-store' } })
+const requireRead = async (storage: StorageDriver, owner: string, auth: Auth) => {
+  if (!(await canRead(storage, owner, auth.identity))) fail('forbidden', 'Not allowed to read these recordings')
+}
+const requireManage = async (storage: StorageDriver, owner: string, auth: Auth) => {
+  if (!(await canManage(storage, owner, auth.identity))) fail('forbidden', 'Only the device and its authorized apps can change recordings')
+}
+const requireOwner = (auth: Auth, owner: string) => {
+  if (auth.identity !== owner) fail('forbidden', 'Only the device can write')
 }
 
-const getPublishedRoute = async (storage: StorageDriver, owner: string, routeId: string, url: URL, options: StorageFetchOptions) => {
-  const publication = await loadPublication(storage, owner, routeId)
-  const record = publication.enabled ? await loadRoute(storage, owner, routeId) : undefined
-  if (!record) return errorResponse('This route is private or unavailable.', 404)
-  const files = record.files.filter((file) => file.uploadedAt && publication.files.some((key) => key.path === file.path && key.checksumSha256 === file.checksumSha256))
-  if (url.pathname.endsWith('/file-url')) {
-    const path = url.searchParams.get('path')
-    const file = files.find((file) => file.path === path)
-    if (!file) return errorResponse('file is not published', 403)
-    const key = dataObjectKey(owner, file.path)
-    const signed = await storage.presignGet({ key, expiresIn: 60, baseUrl: baseUrlForRequest(url, options), object: { owner, path: file.path, key } })
-    return jsonResponse(signed, { headers: { 'Cache-Control': 'no-store' } })
-  }
-  return jsonResponse(
-    { ...record, encryptedSummary: publication.encryptedSummary, plainSummary: publication.plainSummary, files, keys: publication.files.filter((key) => key.path === summaryPath(routeId) || files.some((file) => file.path === key.path)) },
-    { headers: { 'Cache-Control': 'no-store' } },
-  )
+const StoredPublication = PublicationWrite.extend({ encryptedSummary: EncryptedSummaryWrite.shape.encrypted.optional(), summary: RecordingSummary.optional() })
+const loadPublication = async (storage: StorageDriver, owner: string, id: string) => {
+  const text = await storage.getText(`${owner}/${publicationPath(id)}`)
+  return text ? StoredPublication.parse(JSON.parse(text)) : { enabled: false, files: [] as PublishedFileKey[], encryptedSummary: undefined, summary: undefined }
+}
+const fileCount = (files: { path: string }[]) => files.filter((file) => parseFilePath(file.path)).length
+
+const pageLimit = (url: URL, fallback: number) => {
+  const limit = Number(url.searchParams.get('limit') ?? fallback)
+  return Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : fail('bad_request', 'Invalid page size')
 }
 
-const authError = (error: unknown) => {
-  if (error instanceof Response) return error
-  return errorResponse(error instanceof Error ? error.message : String(error), 400)
-}
-
-const baseUrlForRequest = (url: URL, options: StorageFetchOptions) => options.publicBaseUrl ?? url.origin
-
-const putAccess = async (storage: StorageDriver, owner: string, auth: AuthenticatedRequest, usage: UsageStore) => {
-  assertOwner(auth, owner)
-
-  const access = AccessDocument.safeParse(auth.json)
-  if (!access.success) return errorResponse('invalid access document', 400)
-  if (access.data.owner !== owner) return errorResponse('access document owner mismatch', 400)
-  if (!(await verifyAccessDocument(access.data))) return errorResponse('invalid access document signature', 400)
-
-  const key = accessObjectKey(owner)
-  const stored = await storage.getTextVersion(key)
-  // Existing devices can still revoke readers when uploads are disabled.
-  if (!stored) usage.requireAllowed()
-  if (auth.body.length > 1024 * 1024) return errorResponse('Access document too large', 413)
-  // Replacement needs the stored revision, not decryptable grants from its key format.
-  // The incoming document still requires the current schema and the owner's signature.
-  const current = stored ? AccessDocument.pick({ owner: true, version: true }).parse(JSON.parse(stored.text)) : undefined
-  if (current && current.owner !== owner) return errorResponse('stored access document owner mismatch', 500)
-  if (current && access.data.version <= current.version) return errorResponse('access document version must increase', 409)
-
-  if (!(await storage.putTextIfMatch(key, JSON.stringify(access.data), stored?.etag))) {
-    return errorResponse('access document changed; reload before retrying', 409)
-  }
-  return jsonResponse(access.data)
-}
-
-const presignUpload = async (storage: StorageDriver, owner: string, auth: AuthenticatedRequest, url: URL, options: StorageFetchOptions, usage: UsageStore) => {
-  assertOwner(auth, owner)
-  usage.requireAllowed()
-  const request = PresignUploadRequest.parse(auth.json)
-  const route = parseRouteObjectPath(request.path)
-  await usage.assertActive(route.routeId)
-  const routeClaim = await requireClaim(storage, owner, route.routeId)
-  // A route uses one encryption mode, fixed by its first summary.
-  if (isPlainClaim(routeClaim.metadata) !== (request.encryption === NO_ENCRYPTION)) throw new Error('Recording encryption does not match the route')
-  if (!validRecordingSize(request, route)) throw new Error('Invalid recording size')
-  const key = dataObjectKey(owner, route.path)
-  await usage.recover(route.path)
-  const existing = await storage.head(key)
-  if (existing && !existing.metadata?.reservation) {
-    if (existing.checksumSha256 === request.checksumSha256 && existing.size === request.contentLength) {
-      await usage.complete(route.path, request.checksumSha256)
-      return jsonResponse({ uploaded: true })
-    }
-    if (!request.replaceChecksumSha256) return errorResponse('Recording is immutable without an explicit replacement checksum', 409)
-    if (existing.checksumSha256 !== request.replaceChecksumSha256 || !existing.etag) return errorResponse('Recording changed; reload before replacing', 412)
-  } else if (request.replaceChecksumSha256 && !existing?.metadata?.reservation) {
-    return errorResponse('Recording to replace no longer exists', 412)
-  }
-  const expiresIn = Math.min(request.expiresIn ?? DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS)
-  const reservation = await usage.reserveUpload(route.path, request.contentLength, request.checksumSha256, expiresIn, existing?.etag)
-  return jsonResponse(
-    await storage.presignPut({
-      key,
-      contentType: request.contentType,
-      contentLength: request.contentLength,
-      checksumSha256: request.checksumSha256,
-      ifMatch: reservation.etag,
-      metadata: {
-        plain: String(request.plaintextLength),
-        type: request.contentType ?? 'application/octet-stream',
-        ...(request.sourceSha256 ? { source: request.sourceSha256 } : {}),
-        ...(request.encryption === NO_ENCRYPTION ? { encryption: NO_ENCRYPTION } : {}),
-      },
-      expiresIn,
-      baseUrl: baseUrlForRequest(url, options),
-      object: { owner, path: route.path, key },
-    }),
-  )
-}
-const completeUpload = async (storage: StorageDriver, owner: string, auth: AuthenticatedRequest, usage: UsageStore) => {
-  assertOwner(auth, owner)
-  const body = CompleteUploadRequest.parse(auth.json)
-  const route = parseRouteObjectPath(body.path)
-  await usage.assertActive(route.routeId)
-  await requireClaim(storage, owner, route.routeId)
-  const object = await storage.head(dataObjectKey(owner, route.path))
-  if (!object || object.checksumSha256 !== body.checksumSha256) return errorResponse('Uploaded recording does not match', 409)
-  await usage.complete(route.path, body.checksumSha256)
-  return jsonResponse({ ok: true, path: route.path })
-}
-const listRoutes = async (storage: StorageDriver, owner: string, auth: AuthenticatedRequest, url: URL) => {
-  if (!(await canRead(storage, owner, auth.identity))) return errorResponse('Not authorized', 403)
-  const limit = Number(url.searchParams.get('limit') ?? 20)
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid page size')
-  const page = await storage.listPage(`${owner}/summaries/`, limit, url.searchParams.get('cursor') ?? undefined)
-  const entries = await Promise.all(
-    page.objects.map(async (o) => {
-      const info = await storage.head(o.key)
-      return {
-        path: o.key.slice(owner.length + 1),
-        etag: info?.etag ?? o.etag,
-        updatedAt: o.updatedAt,
-        routeId: info?.metadata?.route,
-        expired: info?.metadata?.expired === 'true',
-        deleted: info?.metadata?.deleted === 'true',
-        ...(isPlainClaim(info?.metadata) ? { encryption: NO_ENCRYPTION } : {}),
-      }
-    }),
-  )
-  return jsonResponse({ owner, entries, cursor: page.cursor })
-}
-const getRoute = async (storage: StorageDriver, owner: string, routeId: string, auth: AuthenticatedRequest) => {
-  if (!(await canRead(storage, owner, auth.identity))) return errorResponse('Not authorized', 403)
-  const summary = await claim(storage, owner, routeId)
-  return summary ? jsonResponse({ v: 2, owner, routeId, createdAt: 0, updatedAt: 0, ...summaryFields(summary), deleted: summary.metadata?.deleted === 'true', etag: summary.etag }) : errorResponse('Route not found', 404)
-}
-
-const presignDownload = async (storage: StorageDriver, owner: string, auth: AuthenticatedRequest, url: URL, options: StorageFetchOptions) => {
-  if (!(await canRead(storage, owner, auth.identity))) return errorResponse('not allowed to read this identity folder', 403)
-
-  const body = PresignDownloadRequest.safeParse(auth.json)
-  if (!body.success) return errorResponse('invalid download presign request', 400)
-
-  const path = normalizeObjectPath(body.data.path)
-  const key = dataObjectKey(owner, path)
-  const head = await storage.head(key)
-  if (!head) return errorResponse('object not found', 404)
-
-  return jsonResponse(
-    await storage.presignGet({
-      key,
-      expiresIn: body.data.expiresIn,
-      baseUrl: baseUrlForRequest(url, options),
-      object: { owner, path, key },
-    }),
-  )
-}
-
-const presignDownloadBatch = async (storage: StorageDriver, owner: string, auth: AuthenticatedRequest, url: URL, options: StorageFetchOptions) => {
-  if (!(await canRead(storage, owner, auth.identity))) return errorResponse('not allowed to read this identity folder', 403)
-
-  const body = PresignDownloadBatchRequest.safeParse(auth.json)
-  if (!body.success) return errorResponse('invalid download presign request', 400)
-
-  const urls = await Promise.all(
-    body.data.paths.map(async (requestedPath) => {
-      const path = normalizeObjectPath(requestedPath)
-      const key = dataObjectKey(owner, path)
-      const head = await storage.head(key)
-      if (!head) throw new Error(`object not found: ${path}`)
-      return storage.presignGet({
-        key,
-        expiresIn: body.data.expiresIn,
-        baseUrl: baseUrlForRequest(url, options),
-        object: { owner, path, key },
-      })
-    }),
-  )
-
-  return jsonResponse({ urls })
-}
-
-const withCors = (response: Response, origin: string) => {
-  const headers = new Headers(response.headers)
-  headers.set('Access-Control-Allow-Origin', origin)
-  headers.set('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS')
-  headers.set('Access-Control-Allow-Headers', 'Authorization,Content-Type,Range,X-Amz-Meta-Asius-Sha256')
-  headers.set('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Accept-Ranges')
-  headers.append('Vary', 'Origin')
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
-}
-
-async function readRequestBody(req: Request, declaredLength: number) {
-  const reader = req.body?.getReader()
-  if (!reader) return new Uint8Array()
-  const chunks: Uint8Array[] = []
-  let length = 0
-  try {
-    while (true) {
-      const next = await reader.read()
-      if (next.done) break
-      length += next.value.length
-      if (length > declaredLength || length > MAX_REQUEST_BODY_BYTES) {
-        await reader.cancel()
-        return errorResponse('request body too large', 413)
-      }
-      chunks.push(next.value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  if (length !== declaredLength) return errorResponse('request body length mismatch', 400)
+async function readBody(request: Request) {
+  const declared = request.headers.get('content-length')
+  if (['POST', 'PUT', 'DELETE'].includes(request.method) && declared === null) return fail('length_required', 'Content-Length required')
+  const length = Number(declared ?? 0)
+  if (!Number.isSafeInteger(length) || length < 0 || length > MAX_REQUEST_BODY_BYTES) return fail('payload_too_large', 'Request body too large')
+  const reader = request.body?.getReader()
   const body = new Uint8Array(length)
   let offset = 0
-  for (const chunk of chunks) {
-    body.set(chunk, offset)
-    offset += chunk.length
+  while (reader) {
+    const next = await reader.read()
+    if (next.done) break
+    if (offset + next.value.length > length) {
+      await reader.cancel()
+      return fail('payload_too_large', 'Request body too large')
+    }
+    body.set(next.value, offset)
+    offset += next.value.length
   }
-  return body
+  return offset === length ? body : fail('bad_request', 'Request body length mismatch')
 }
 
 export const createStorageFetch = (storage: StorageDriver, options: StorageFetchOptions = {}) => {
-  const handle = async (req: Request) => {
-    const url = new URL(req.url)
-
-    if (req.method === 'OPTIONS') return new Response(null, { status: 204 })
-    if (req.method === 'GET' && url.pathname === '/') return textResponse('Asius encrypted Storage API')
-    if (req.method === 'GET' && url.pathname === '/health') return textResponse('ok')
-    if (req.method === 'GET' && url.pathname === '/v1/config') {
-      const sharingPublicKey = options.sharingPublicKey?.trim() || undefined
-      const sharingStoragePublicKey = options.sharingStoragePublicKey?.trim() || undefined
-      return jsonResponse(DataServiceConfig.parse({ sharingPublicKey, sharingStoragePublicKey }))
-    }
-    if (url.pathname.startsWith('/v1/blob/') && storage.handleLocalBlobRequest) {
-      return storage.handleLocalBlobRequest(req, url.pathname.slice('/v1/blob/'.length))
-    }
-
-    if (!url.pathname.startsWith('/v1/')) return errorResponse('not found', 404)
-
-    const published = /^\/v1\/published\/([^/]+)\/([^/]+)(?:\/file-url)?$/.exec(url.pathname)
-    if (published && req.method === 'GET') {
-      if (!Address.safeParse(published[1]).success) return errorResponse('invalid owner', 400)
-      try {
-        if (!(await options.isRegistered?.(published[1]))) return errorResponse('This route is private or unavailable.', 404)
-      } catch {
-        return errorResponse('Device registration is unavailable', 503)
-      }
-      try {
-        return await getPublishedRoute(storage, published[1], normalizeRouteId(published[2]), url, options)
-      } catch (error) {
-        return authError(error)
-      }
-    }
-
-    const owner = ownerFromPath(url.pathname)
-    if (!owner) return errorResponse('missing owner', 404)
-    if (!Address.safeParse(owner).success) return errorResponse('invalid owner', 400)
-
-    const contentLength = req.headers.get('content-length')
-    if ((req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') && contentLength === null) return errorResponse('Content-Length required', 411)
-    const declaredLength = Number(contentLength ?? 0)
-    if (!Number.isSafeInteger(declaredLength) || declaredLength < 0 || declaredLength > MAX_REQUEST_BODY_BYTES) return errorResponse('request body too large', 413)
-    const body = await readRequestBody(req, declaredLength)
-    if (body instanceof Response) return body
-    const now = (options.now ?? Date.now)()
-    let auth: Awaited<ReturnType<typeof authenticate>>
+  const replay = options.replay ?? memoryReplayGuard()
+  const baseUrl = (url: URL) => options.publicBaseUrl ?? url.origin
+  const limited = async (limiter: Limiter | undefined, key: string) => {
+    if (!limiter) return
+    let allowed: boolean
     try {
-      auth = await authenticate(req, body, url, now)
+      allowed = await limiter(key)
     } catch {
-      return errorResponse('invalid authenticated request', 400)
+      return fail('unavailable', 'Rate limits are unavailable. Please retry.', { retryAfter: 5 })
     }
-    if (auth instanceof Response) return auth
-
-    try {
-      if (!(await options.isRegistered?.(owner))) return errorResponse('Connect over Bluetooth and enable Asius services in the app.', 403)
-    } catch {
-      return errorResponse('Device registration is unavailable', 503)
-    }
-
-    try {
-      const ownerRoute = route(url.pathname, owner)
-      const usage = new UsageStore(storage, owner, { ...options, registered: true })
-
-      if (ownerRoute === '/access' && req.method === 'GET') return await getAccess(storage, owner, auth)
-      if (ownerRoute === '/access' && req.method === 'PUT') return await putAccess(storage, owner, auth, usage)
-      if (ownerRoute === '/storage' && req.method === 'GET') {
-        if (!usage.allowed && !(await storage.head(accessObjectKey(owner)))) {
-          return jsonResponse({ uploadAllowed: false, usedBytes: 0, reservedBytes: 0, limitBytes: options.storageLimitBytes ?? DEVICE_STORAGE_BYTES, retentionDays: options.retentionDays ?? 30, preserved: [], canManage: false })
-        }
-        if (!(await canRead(storage, owner, auth.identity))) return errorResponse('Not authorized', 403)
-        return jsonResponse(await usage.status(await canManagePublication(storage, owner, auth.identity)), { headers: { 'Cache-Control': 'no-store' } })
-      }
-      const preservationMatch = /^\/routes\/([^/]+)\/preservation$/.exec(ownerRoute)
-      if (preservationMatch && req.method === 'PUT') {
-        if (!(await canManagePublication(storage, owner, auth.identity))) return errorResponse('Only device owners can preserve routes', 403)
-        const routeId = normalizeRouteId(preservationMatch[1])
-        await requireClaim(storage, owner, routeId)
-        return jsonResponse(await usage.setPreserved(routeId, PreservationWrite.parse(auth.json).preserved))
-      }
-      if (ownerRoute === '/routes' && req.method === 'GET') return await listRoutes(storage, owner, auth, url)
-      const publicationMatch = /^\/routes\/([^/]+)\/public$/.exec(ownerRoute)
-      if (publicationMatch) {
-        const routeId = normalizeRouteId(publicationMatch[1])
-        if (req.method === 'PUT') return await putRoutePublication(storage, owner, routeId, auth, usage)
-        if (req.method === 'GET') {
-          if (!(await canRead(storage, owner, auth.identity))) return errorResponse('not allowed', 403)
-          const publication = await loadPublication(storage, owner, routeId)
-          return jsonResponse({ enabled: publication.enabled, fileCount: publicationFileCount(publication.files), canManage: await canManagePublication(storage, owner, auth.identity) }, { headers: { 'Cache-Control': 'no-store' } })
-        }
-      }
-      const filesMatch = /^\/routes\/([^/]+)\/files$/.exec(ownerRoute)
-      if (filesMatch && req.method === 'GET') {
-        if (!(await canRead(storage, owner, auth.identity))) return errorResponse('Not authorized', 403)
-        const routeId = normalizeRouteId(filesMatch[1])
-        if (!(await claim(storage, owner, routeId))) return errorResponse('Route not found', 404)
-        const page = await storage.listPage(`${owner}/routes/${routeId}/`, 100, url.searchParams.get('cursor') ?? undefined)
-        return jsonResponse({ files: (await Promise.all(page.objects.map((o) => storedFile(storage, owner, o.key)))).filter(Boolean), cursor: page.cursor })
-      }
-      const routeMatch = /^\/routes\/([^/]+)$/.exec(ownerRoute)
-      if (routeMatch && (req.method === 'PUT' || req.method === 'DELETE')) {
-        if (req.method === 'DELETE') {
-          if (!(await canManagePublication(storage, owner, auth.identity))) return errorResponse('Not authorized', 403)
-        } else {
-          assertOwner(auth, owner)
-          usage.requireAllowed()
-        }
-        return await writeSummary(storage, owner, normalizeRouteId(routeMatch[1]), auth.json, req.method === 'DELETE', usage)
-      }
-      if (routeMatch && req.method === 'GET') return await getRoute(storage, owner, routeMatch[1], auth)
-      if (ownerRoute === '/uploads' && req.method === 'POST') {
-        return await presignUpload(storage, owner, auth, url, options, usage)
-      }
-      if (ownerRoute === '/uploads/complete' && req.method === 'POST') return await completeUpload(storage, owner, auth, usage)
-      if (ownerRoute === '/downloads' && req.method === 'POST') return await presignDownload(storage, owner, auth, url, options)
-      if (ownerRoute === '/downloads/batch' && req.method === 'POST') {
-        return await presignDownloadBatch(storage, owner, auth, url, options)
-      }
-    } catch (error) {
-      return authError(error)
-    }
-
-    return errorResponse('not found', 404)
+    if (!allowed) fail('rate_limited', 'Too many requests. Try again shortly.', { retryAfter: 60 })
   }
-  const corsOrigin = options.corsOrigin ?? '*'
-  return async (req: Request) => withCors(await handle(req), corsOrigin)
+  const registered = async (owner: string) => {
+    if (!options.isRegistered) return true
+    try {
+      return await options.isRegistered(owner)
+    } catch {
+      return fail('unavailable', 'Device registration is unavailable. Please retry.', { retryAfter: 5 })
+    }
+  }
+  const presignGet = (owner: string, path: string, url: URL, expiresIn = DEFAULT_PRESIGN_EXPIRES_SECONDS) =>
+    storage.presignGet({ key: `${owner}/${path}`, expiresIn: Math.min(expiresIn, MAX_PRESIGN_EXPIRES_SECONDS), baseUrl: baseUrl(url), path })
+
+  const published = async (owner: string, id: string, url: URL, file?: string) => {
+    const publication = await loadPublication(storage, owner, id)
+    const recording = publication.enabled ? await storedRecording(storage, owner, id) : undefined
+    if (!recording) return fail('not_found', 'This recording is private or unavailable')
+    const files = recording.files.filter((entry) => publication.files.some((key) => key.path === entry.path && key.checksumSha256 === entry.checksumSha256))
+    if (file !== undefined) {
+      const match = files.find((entry) => entry.path === file)
+      if (!match) return fail('not_found', 'This file is not published')
+      return json(await presignGet(owner, match.path, url, PUBLISHED_FILE_URL_SECONDS))
+    }
+    const body: PublishedRecording = {
+      owner,
+      recordingId: id,
+      ...(publication.summary ? { summary: publication.summary, encryption: NO_ENCRYPTION } : { encryptedSummary: publication.encryptedSummary }),
+      files,
+      keys: publication.files.filter((key) => key.path === summaryPath(id) || files.some((entry) => entry.path === key.path)),
+    }
+    return json(body)
+  }
+
+  const putPublication = async (owner: string, id: string, auth: Auth, usage: UsageStore) => {
+    await requireManage(storage, owner, auth)
+    await requireClaim(storage, owner, id)
+    const publication = parsed(PublicationWrite, auth.json, 'Invalid publication')
+    const recording = await storedRecording(storage, owner, id)
+    if (!recording) return fail('not_found', 'Recording not found')
+    if (publication.enabled && !publication.files.some((file) => file.path === summaryPath(id))) return fail('bad_request', 'Include the recording summary')
+    const plain = isPlain(recording.stored.metadata)
+    const summaryBytes = plain ? new TextEncoder().encode(recording.stored.text) : fromBase64Url(recording.stored.text)
+    for (const entry of publication.files) {
+      const isSummary = entry.path === summaryPath(id)
+      const file = recording.files.find((file) => file.path === entry.path && file.checksumSha256 === entry.checksumSha256)
+      if (isSummary ? entry.checksumSha256 !== (await sha256Base64Url(summaryBytes)) : !file) return fail('bad_request', 'The publication names a file that is not stored')
+      // Plain files are published without keys. Encrypted files always need their file key.
+      if ((isSummary ? plain : file?.encryption === NO_ENCRYPTION) !== (entry.key === undefined)) return fail('bad_request', 'Publication keys do not match file encryption')
+    }
+    const value = publication.enabled ? { ...publication, ...summaryFields(recording.stored) } : { enabled: false, files: [] }
+    const path = publicationPath(id)
+    await usage.recover(path)
+    const previous = await storage.head(`${owner}/${path}`)
+    if (!(await usage.writeText(path, JSON.stringify(value), previous?.etag, {}, id))) return fail('conflict', 'Publication changed. Please retry.')
+    return json({ enabled: value.enabled, fileCount: fileCount(value.files), canManage: true })
+  }
+
+  const presignUpload = async (owner: string, auth: Auth, url: URL, usage: UsageStore) => {
+    requireOwner(auth, owner)
+    usage.requireAllowed()
+    const request = parsed(PresignUploadRequest, auth.json, 'Invalid upload request')
+    const { recordingId: id, file } = parseFilePath(request.path)!
+    await usage.assertActive(id)
+    const summary = await requireClaim(storage, owner, id)
+    // A recording uses one encryption mode, fixed by its first summary.
+    if (isPlain(summary.metadata) !== (request.encryption === NO_ENCRYPTION)) return fail('encryption_mismatch', 'File encryption does not match the recording')
+    if (!validSize(request, file)) return fail('bad_request', 'Invalid file size')
+    const key = `${owner}/${request.path}`
+    await usage.recover(request.path)
+    const existing = await storage.head(key)
+    if (!existing && (await storage.listPage(filesKeyPrefix(owner, id), MAX_RECORDING_FILES)).objects.length >= MAX_RECORDING_FILES) return fail('bad_request', `A recording has at most ${MAX_RECORDING_FILES} files`)
+    if (existing && !existing.metadata?.reservation) {
+      if (existing.checksumSha256 === request.checksumSha256 && existing.size === request.contentLength) {
+        await usage.complete(request.path, request.checksumSha256)
+        return json({ uploaded: true })
+      }
+      if (!request.replaceChecksumSha256) return fail('conflict', 'Stored files are immutable without a replacement checksum')
+      if (existing.checksumSha256 !== request.replaceChecksumSha256 || !existing.etag) return fail('precondition_failed', 'The file changed. Reload before replacing.')
+    } else if (request.replaceChecksumSha256 && !existing?.metadata?.reservation) {
+      return fail('precondition_failed', 'The file to replace no longer exists')
+    }
+    const expiresIn = Math.min(request.expiresIn ?? DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS)
+    const reservation = await usage.reserveUpload(request.path, request.contentLength, request.checksumSha256, expiresIn, existing?.etag)
+    return json(
+      await storage.presignPut({
+        key,
+        contentType: request.contentType,
+        contentLength: request.contentLength,
+        checksumSha256: request.checksumSha256,
+        ifMatch: reservation.etag,
+        metadata: {
+          plain: String(request.plaintextLength),
+          type: request.contentType ?? 'application/octet-stream',
+          ...(request.sourceSha256 ? { source: request.sourceSha256 } : {}),
+          ...(request.encryption === NO_ENCRYPTION ? { encryption: NO_ENCRYPTION } : {}),
+        },
+        expiresIn,
+        baseUrl: baseUrl(url),
+        path: request.path,
+      }),
+    )
+  }
+
+  const completeUpload = async (owner: string, auth: Auth, usage: UsageStore) => {
+    requireOwner(auth, owner)
+    const body = parsed(CompleteUploadRequest, auth.json, 'Invalid upload completion')
+    const { recordingId: id } = parseFilePath(body.path)!
+    await usage.assertActive(id)
+    await requireClaim(storage, owner, id)
+    const object = await storage.head(`${owner}/${body.path}`)
+    if (!object || object.checksumSha256 !== body.checksumSha256) return fail('conflict', 'The uploaded file does not match')
+    await usage.complete(body.path, body.checksumSha256)
+    return json({ path: body.path })
+  }
+
+  const listRecordings = async (owner: string, url: URL) => {
+    const page = await storage.listPage(indexPrefix(owner), pageLimit(url, 20), url.searchParams.get('cursor') || undefined)
+    const recordings = await Promise.all(
+      page.objects.map(async (object) => {
+        const id = recordingFromIndex(object.key)
+        const info = await storage.head(summaryKey(owner, id))
+        return info && info.metadata?.recording === id ? entryOf(id, info) : undefined
+      }),
+    )
+    return json({ recordings: recordings.filter((entry) => entry !== undefined), cursor: page.cursor ?? null })
+  }
+
+  const listFiles = async (owner: string, id: string, url: URL) => {
+    if (!(await claim(storage, owner, id))) return fail('not_found', 'Recording not found')
+    const page = await storage.listPage(filesKeyPrefix(owner, id), pageLimit(url, 100), url.searchParams.get('cursor') || undefined)
+    const files = (await Promise.all(page.objects.map((object) => storedFile(storage, owner, object.key)))).filter((file) => file !== undefined)
+    return json({ files, cursor: page.cursor ?? null })
+  }
+
+  const downloads = async (owner: string, auth: Auth, url: URL) => {
+    const body = parsed(DownloadRequest, auth.json, 'Invalid download request')
+    const urls = await Promise.all(
+      body.paths.map(async (path) => {
+        const file = parseFilePath(path)
+        if (!file && !(path.startsWith('recordings/') && path === summaryPath(path.split('/')[1] ?? ''))) return fail('bad_request', 'Invalid file path')
+        if (!(await storage.head(`${owner}/${path}`))) return fail('not_found', 'File not found')
+        return presignGet(owner, path, url, body.expiresIn)
+      }),
+    )
+    return json({ urls })
+  }
+
+  const putAccess = async (owner: string, auth: Auth, usage: UsageStore, size: number) => {
+    requireOwner(auth, owner)
+    if (size > 1024 * 1024) return fail('payload_too_large', 'Access document too large')
+    const access = parsed(AccessDocument, auth.json, 'Invalid access document')
+    if (access.owner !== owner || !(await verifyAccessDocument(access))) return fail('bad_request', 'Invalid access document signature')
+    const key = accessObjectKey(owner)
+    const stored = await storage.getTextVersion(key)
+    // A device can still revoke readers when uploads are disabled.
+    if (!stored) usage.requireAllowed()
+    // Replacement needs the stored revision, not the grants of an older key format.
+    const current = stored ? AccessDocument.pick({ owner: true, version: true }).parse(JSON.parse(stored.text)) : undefined
+    if (current && access.version <= current.version) return fail('conflict', 'The access document version must increase')
+    if (!(await storage.putTextIfMatch(key, JSON.stringify(access), stored?.etag))) return fail('conflict', 'The access document changed. Reload before retrying.')
+    return json(access)
+  }
+
+  const ownerRequest = async (request: Request, url: URL, owner: string, route: string) => {
+    const body = await readBody(request)
+    const claims = await verifyRequest(request, body, { audience: baseUrl(url), replay, now: (options.now ?? Date.now)() })
+    await limited(options.identityLimiter, claims.identity)
+    let value: unknown
+    if (body.length) {
+      try {
+        value = JSON.parse(new TextDecoder().decode(body))
+      } catch {
+        return fail('invalid_json', 'Invalid JSON')
+      }
+    }
+    const auth: Auth = { identity: claims.identity, json: value }
+    if (!(await registered(owner))) return fail('registration_required', 'Connect over Bluetooth and enable Asius services in the app.')
+    const usage = new UsageStore(storage, owner, { ...options, registered: true })
+    const method = request.method
+    if (route === '/access') {
+      if (method === 'GET') {
+        await requireRead(storage, owner, auth)
+        return json((await loadAccess(storage, owner)) ?? fail('not_found', 'No access document'))
+      }
+      if (method === 'PUT') return putAccess(owner, auth, usage, body.length)
+    }
+    if (route === '/storage' && method === 'GET') {
+      await requireRead(storage, owner, auth)
+      return json(await usage.status(await canManage(storage, owner, auth.identity)))
+    }
+    if (route === '/uploads' && method === 'POST') return presignUpload(owner, auth, url, usage)
+    if (route === '/uploads/complete' && method === 'POST') return completeUpload(owner, auth, usage)
+    if (route === '/downloads' && method === 'POST') {
+      await requireRead(storage, owner, auth)
+      return downloads(owner, auth, url)
+    }
+    if (route === '/recordings' && method === 'GET') {
+      await requireRead(storage, owner, auth)
+      return listRecordings(owner, url)
+    }
+    const [, rawId, sub] = /^\/recordings\/([^/]+)(\/files|\/preservation|\/publication)?$/.exec(route) ?? []
+    if (!rawId) return fail('not_found', 'Not found')
+    const id = recordingId(rawId)
+    if (!sub && method === 'GET') {
+      await requireRead(storage, owner, auth)
+      const stored = await claim(storage, owner, id)
+      if (!stored) return fail('not_found', 'Recording not found')
+      const info = await storage.head(summaryKey(owner, id))
+      return json({ ...entryOf(id, { ...info!, etag: stored.etag, metadata: stored.metadata }), ...summaryFields(stored) })
+    }
+    if (!sub && method === 'PUT') {
+      requireOwner(auth, owner)
+      usage.requireAllowed()
+      return writeSummary(storage, owner, id, auth.json, false, usage)
+    }
+    if (!sub && method === 'DELETE') {
+      await requireManage(storage, owner, auth)
+      return writeSummary(storage, owner, id, auth.json, true, usage)
+    }
+    if (sub === '/files' && method === 'GET') {
+      await requireRead(storage, owner, auth)
+      return listFiles(owner, id, url)
+    }
+    if (sub === '/preservation' && method === 'PUT') {
+      await requireManage(storage, owner, auth)
+      await requireClaim(storage, owner, id)
+      await usage.setPreserved(id, parsed(PreservationWrite, auth.json, 'Invalid preservation').preserved)
+      return json(await usage.status(true))
+    }
+    if (sub === '/publication') {
+      if (method === 'PUT') return putPublication(owner, id, auth, usage)
+      if (method === 'GET') {
+        await requireRead(storage, owner, auth)
+        const publication = await loadPublication(storage, owner, id)
+        return json({ enabled: publication.enabled, fileCount: fileCount(publication.files), canManage: await canManage(storage, owner, auth.identity) })
+      }
+    }
+    return fail('method_not_allowed', 'Method not allowed')
+  }
+
+  const handle = async (request: Request) => {
+    const url = new URL(request.url)
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204 })
+    if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) return json({ service: 'asius-storage', version: options.version ?? 'dev', status: 'ok' })
+    await limited(options.ipLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+    if (request.method === 'GET' && url.pathname === '/v1/config') {
+      return json(StorageConfig.parse({ sharingPublicKey: options.sharingPublicKey?.trim() || undefined, sharingStoragePublicKey: options.sharingStoragePublicKey?.trim() || undefined }))
+    }
+    if (url.pathname.startsWith('/v1/blob/') && storage.handleLocalBlobRequest) return storage.handleLocalBlobRequest(request, url.pathname.slice('/v1/blob/'.length))
+    const publishedMatch = /^\/v1\/published\/([^/]+)\/([^/]+)(?:\/(file-url))?$/.exec(url.pathname)
+    if (publishedMatch) {
+      if (request.method !== 'GET') return fail('method_not_allowed', 'Method not allowed')
+      await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+      const [, owner, id, fileUrl] = publishedMatch
+      if (!isAddress(owner)) return fail('bad_request', 'Invalid owner')
+      if (!(await registered(owner))) return fail('not_found', 'This recording is private or unavailable')
+      return published(owner, recordingId(id), url, fileUrl ? (url.searchParams.get('path') ?? '') : undefined)
+    }
+    const ownerMatch = /^\/v1\/([^/]+)(\/.*)$/.exec(url.pathname)
+    if (!ownerMatch) return fail('not_found', 'Not found')
+    if (!isAddress(ownerMatch[1])) return fail('bad_request', 'Invalid owner')
+    return ownerRequest(request, url, ownerMatch[1], ownerMatch[2])
+  }
+
+  const cors = {
+    'access-control-allow-origin': options.corsOrigin ?? '*',
+    'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'access-control-allow-headers': 'authorization, content-type, range',
+    'access-control-expose-headers': 'content-length, content-range, accept-ranges, retry-after, x-request-id',
+    'access-control-max-age': '86400',
+  }
+  return async (request: Request) => {
+    const requestId = crypto.randomUUID()
+    let response: Response
+    try {
+      response = await handle(request)
+    } catch (error) {
+      response = toErrorResponse(error)
+    }
+    const headers = new Headers(withRequestId(response, requestId).headers)
+    for (const [name, value] of Object.entries(cors)) headers.set(name, value)
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+  }
 }
+

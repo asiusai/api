@@ -1,8 +1,9 @@
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { dirname, join, resolve, sep } from 'node:path'
-import { toBase64Url } from '../../auth/helpers.ts'
-import { DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS, PresignedUrl } from './schema.ts'
+import { toBase64Url } from '../../auth/crypto.ts'
+import { errorResponse } from '../../auth/errors.ts'
+import { DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS } from '../../schema/storage.ts'
 import type { StorageDriver } from './storage.ts'
 
 type LocalToken = {
@@ -120,7 +121,7 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
     key: string,
     expiresIn: number,
     baseUrl: string,
-    object: PresignedUrl['object'],
+    path: string,
     contentType?: string,
     contentLength?: number,
     checksumSha256?: string,
@@ -143,14 +144,14 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
       url: `${baseUrl.replace(/\/$/, '')}/v1/blob/${token}`,
       headers,
       expiresAt,
-      object,
+      path,
     }
   }
 
   return {
-    presignPut: async ({ key, contentType, contentLength, checksumSha256, expiresIn, baseUrl, object, metadata, immutable, ifMatch }) =>
-      presign('PUT', key, normalizeExpiresIn(expiresIn), baseUrl, object, contentType, contentLength, checksumSha256, metadata, immutable, ifMatch),
-    presignGet: async ({ key, expiresIn, baseUrl, object }) => presign('GET', key, normalizeExpiresIn(expiresIn), baseUrl, object),
+    presignPut: async ({ key, contentType, contentLength, checksumSha256, expiresIn, baseUrl, path, metadata, immutable, ifMatch }) =>
+      presign('PUT', key, normalizeExpiresIn(expiresIn), baseUrl, path, contentType, contentLength, checksumSha256, metadata, immutable, ifMatch),
+    presignGet: async ({ key, expiresIn, baseUrl, path }) => presign('GET', key, normalizeExpiresIn(expiresIn), baseUrl, path),
     list: async (prefix) => {
       assertSafeKey(prefix.endsWith('/') ? `${prefix}x` : prefix || 'x')
       const keys = (await walk(resolve(root))).filter((key) => key.startsWith(prefix))
@@ -214,19 +215,19 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
     },
     handleLocalBlobRequest: async (req, token) => {
       const entry = tokens.get(token)
-      if (!entry || entry.expiresAt < Date.now()) return localResponse('Expired or invalid presigned URL', { status: 403 })
-      if (req.method !== entry.method) return localResponse('Invalid method for presigned URL', { status: 405 })
+      if (!entry || entry.expiresAt < Date.now()) return errorResponse('forbidden', 'Expired or invalid download or upload URL')
+      if (req.method !== entry.method) return errorResponse('method_not_allowed', 'Invalid method for this URL')
 
       const path = objectPath(root, entry.key)
       if (entry.method === 'PUT') {
         tokens.delete(token)
-        if (entry.contentType && req.headers.get('content-type') !== entry.contentType) return localResponse('Content-Type mismatch', { status: 400 })
+        if (entry.contentType && req.headers.get('content-type') !== entry.contentType) return errorResponse('bad_request', 'Content-Type mismatch')
         const declaredLength = req.headers.get('content-length')
-        if (entry.contentLength !== undefined && declaredLength !== String(entry.contentLength)) return localResponse('Content-Length mismatch', { status: 400 })
+        if (entry.contentLength !== undefined && declaredLength !== String(entry.contentLength)) return errorResponse('bad_request', 'Content-Length mismatch')
         const bytes = new Uint8Array(await req.arrayBuffer())
-        if (entry.contentLength !== undefined && bytes.length !== entry.contentLength) return localResponse('Content-Length mismatch', { status: 400 })
+        if (entry.contentLength !== undefined && bytes.length !== entry.contentLength) return errorResponse('bad_request', 'Content-Length mismatch')
         if (entry.checksumSha256 && toBase64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))) !== entry.checksumSha256) {
-          return localResponse('Checksum mismatch', { status: 400 })
+          return errorResponse('bad_request', 'Checksum mismatch')
         }
         await mkdir(dirname(path), { recursive: true })
         const lockPath = `${path}.lock`
@@ -234,12 +235,12 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
           if (error.code === 'EEXIST') return undefined
           throw error
         })
-        if (!lock) return localResponse('Recording changed', { status: 412 })
+        if (!lock) return errorResponse('precondition_failed', 'The file changed')
         const temporary = `${path}.${crypto.randomUUID()}.tmp`
         try {
           const existing = await fileInfo(entry.key)
-          if (entry.immutable && existing) return localResponse('Already exists', { status: 412 })
-          if (entry.ifMatch && existing?.etag !== entry.ifMatch) return localResponse('Recording changed', { status: 412 })
+          if (entry.immutable && existing) return errorResponse('precondition_failed', 'The file exists')
+          if (entry.ifMatch && existing?.etag !== entry.ifMatch) return errorResponse('precondition_failed', 'The file changed')
           await writeFile(temporary, bytes)
           await rename(temporary, path)
           await writeMetadata(entry.key, { ...entry.metadata, ...(entry.checksumSha256 ? { 'asius-sha256': entry.checksumSha256 } : {}) })
@@ -252,7 +253,7 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
       }
 
       const file = Bun.file(path)
-      if (!(await file.exists())) return localResponse('Recording not found', { status: 404 })
+      if (!(await file.exists())) return errorResponse('not_found', 'File not found')
       const range = contentRange(req.headers.get('range'), file.size)
       if (req.headers.has('range') && !range) return localResponse(null, { status: 416, headers: { 'Content-Range': `bytes */${file.size}` } })
       if (range) {

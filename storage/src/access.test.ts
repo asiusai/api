@@ -1,12 +1,13 @@
 import { expect, test } from 'bun:test'
-import { generateKeypair, signMLDSA65, signingPublicKeyFromPrivateKey, toBase64Url } from '../../auth/crypto.ts'
-import { canonicalJSON, sha256Base64Url } from './crypto.ts'
+import { signMLDSA65, signingPublicKeyFromPrivateKey, toBase64Url } from '../../auth/crypto.ts'
+import { signedRequest, testIdentity } from '../../test/identity.ts'
+import { canonicalJSON } from './crypto.ts'
 import { accessObjectKey, createStorageFetch } from './server.ts'
 import type { StorageDriver } from './storage.ts'
 
 test('owner replaces obsolete grants while enforcing current signatures, revisions, and conditional writes', async () => {
-  const owner = await generateKeypair()
-  const other = await generateKeypair()
+  const owner = await testIdentity()
+  const other = await testIdentity()
   const signingKey = signingPublicKeyFromPrivateKey(owner.privateKey)
   const sign = async (value: unknown, privateKey = owner.privateKey) =>
     toBase64Url(await signMLDSA65(new TextEncoder().encode(canonicalJSON(value)), privateKey))
@@ -38,19 +39,7 @@ test('owner replaces obsolete grants while enforcing current signatures, revisio
     },
   } as StorageDriver
   const handle = createStorageFetch(storage, { isRegistered: async () => true })
-  const request = async (value: unknown, identity = owner) => {
-    const body = JSON.stringify(value)
-    const path = `/v1/${owner.publicKey}/access`
-    const proof = {
-      scope: 'asius-storage-request-pq-v1', v: 2, timestamp: Math.floor(Date.now() / 1000),
-      identity: identity.publicKey, signingKey: signingPublicKeyFromPrivateKey(identity.privateKey),
-      method: 'PUT', path, bodyHash: await sha256Base64Url(body),
-    }
-    return handle(new Request(`https://storage.test${path}`, {
-      method: 'PUT', body,
-      headers: { 'content-length': String(new TextEncoder().encode(body).length), authorization: `Data ${toBase64Url(JSON.stringify({ ...proof, signature: await sign(proof, identity.privateKey) }))}` },
-    }))
-  }
+  const request = async (value: unknown, identity = owner) => handle(await signedRequest(identity, `https://storage.test/v1/${owner.publicKey}/access`, 'PUT', value))
   expect((await request(obsolete)).status).toBe(400)
   expect((await request(await document(7))).status).toBe(409)
   expect((await request(await document(8), other)).status).toBe(403)

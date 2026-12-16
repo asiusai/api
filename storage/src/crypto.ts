@@ -1,5 +1,5 @@
 import { fromBase64Url, toBase64Url, verifyMLDSA65 } from '../../auth/crypto.ts'
-import { AccessDocument, DATA_ENCRYPTION_MAGIC, EncryptedObjectHeader } from './schema.ts'
+import { AccessDocument, DATA_ENCRYPTION_MAGIC, EncryptedObjectHeader } from '../../schema/storage.ts'
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 

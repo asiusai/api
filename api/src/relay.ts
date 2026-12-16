@@ -1,8 +1,17 @@
 import type { DurableObjectNamespace, DurableObjectState, WebSocket as Socket } from '@cloudflare/workers-types'
-import { Address, parseJSON } from '../../auth/helpers'
-import { verifyRelayChallenge } from '../../auth/relay-auth'
-import { deviceRegistered, REGISTRATION_REQUIRED } from '../../auth/registration'
+import { errorResponse } from '../../auth/errors.ts'
+import { verifyRelayChallenge } from '../../auth/relay-auth.ts'
+import { requireRegistered } from '../../auth/registration.ts'
+import { isAddress } from '../../schema/address.ts'
 import type { RateLimiter } from './ip-limit.ts'
+
+const parseJSON = (text: string) => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
 
 declare const WebSocketPair: { new (): { 0: Socket; 1: Socket } }
 export type RelayEnv = { REGISTRY: DurableObjectNamespace; PEERS: DurableObjectNamespace; CONNECTION_LIMITER: RateLimiter; HANDOFF_LIMITER: RateLimiter }
@@ -31,21 +40,20 @@ export async function relayRequest(request: Request, env: RelayEnv) {
   const url = new URL(request.url)
   const handoff = url.pathname.startsWith('/v1/handoff/')
   const match = /^\/v1\/(?:room|handoff)\/([^/]+)\/([^/]+)$/.exec(url.pathname)
-  if (!match) return new Response('Not found', { status: 404 })
-  if (!Address.safeParse(match[1]).success || !Address.safeParse(match[2]).success) return new Response('Invalid identity', { status: 400 })
-  if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response('Expected WebSocket upgrade', { status: 426 })
+  if (!match) return errorResponse('not_found', 'Not found')
+  if (!isAddress(match[1]) || !isAddress(match[2])) return errorResponse('bad_request', 'Invalid identity')
+  if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return errorResponse('upgrade_required', 'Expected WebSocket upgrade')
+  const ip = request.headers.get('CF-Connecting-IP')
   try {
-    const ip = request.headers.get('CF-Connecting-IP')
-    if (!ip || !env.CONNECTION_LIMITER || !(await env.CONNECTION_LIMITER.limit({ key: ip })).success) return new Response('Too many connections', { status: 429, headers: { 'retry-after': '60' } })
-    if (handoff) {
-      if (!env.HANDOFF_LIMITER || !(await env.HANDOFF_LIMITER.limit({ key: ip })).success) return new Response('Too many pairing attempts', { status: 429 })
-    } else if (!(await deviceRegistered(env.REGISTRY, match[1]))) return new Response(REGISTRATION_REQUIRED, { status: 403 })
+    if (!ip || !(await env.CONNECTION_LIMITER.limit({ key: ip })).success) return errorResponse('rate_limited', 'Too many connections', { retryAfter: 60 })
+    if (handoff && !(await env.HANDOFF_LIMITER.limit({ key: ip })).success) return errorResponse('rate_limited', 'Too many pairing attempts', { retryAfter: 60 })
   } catch {
-    return new Response('Device registration is unavailable', { status: 503 })
+    return errorResponse('unavailable', 'Rate limits are unavailable. Please retry.', { retryAfter: 5 })
   }
-  return env.PEERS.get(env.PEERS.idFromName(handoff ? `handoff:${match[1]}` : match[1])).fetch('https://room/connect', {
+  if (!handoff) await requireRegistered(env.REGISTRY, match[1])
+  return (await env.PEERS.get(env.PEERS.idFromName(handoff ? `handoff:${match[1]}` : match[1])).fetch('https://room/connect', {
     headers: { Upgrade: 'websocket', 'X-Room': match[1], 'X-Identity': match[2], ...(handoff ? { 'X-Handoff': '1' } : {}) },
-  })
+  })) as unknown as Response
 }
 
 // One object per owner. Keep the deployed class name; no stored data needs migration.
@@ -106,17 +114,17 @@ export class Peer {
   async fetch(request: Request) {
     const room = request.headers.get('X-Room'),
       id = request.headers.get('X-Identity')
-    if (new URL(request.url).pathname !== '/connect' || request.headers.get('Upgrade') !== 'websocket' || !room || !id) return new Response('Not found', { status: 404 })
+    if (new URL(request.url).pathname !== '/connect' || request.headers.get('Upgrade') !== 'websocket' || !room || !id) return errorResponse('not_found', 'Not found')
     const owner = this.owner()
     const handoff = request.headers.get('X-Handoff') === '1'
-    if (owner && handoff !== !!attachment(owner).handoffUntil) return new Response('Wrong room type', { status: 400 })
+    if (owner && handoff !== !!attachment(owner).handoffUntil) return errorResponse('bad_request', 'Wrong room type')
     if (owner && attachment(owner).handoffUntil && attachment(owner).handoffUntil! <= Date.now()) {
       this.remove(owner, 1008, 'Pairing code expired')
-      return new Response('Pairing code expired', { status: 410 })
+      return errorResponse('expired', 'Pairing code expired')
     }
-    if (id !== room && !owner) return new Response('Device is offline', { status: 503 })
+    if (id !== room && !owner) return errorResponse('device_offline', 'Device is offline')
     const sockets = this.sockets()
-    if (sockets.length >= (handoff ? 2 : 64) || sockets.filter((ws) => !attachment(ws).admitted).length >= (handoff ? 1 : 8)) return new Response('Room is busy', { status: 429 })
+    if (sockets.length >= (handoff ? 2 : 64) || sockets.filter((ws) => !attachment(ws).admitted).length >= (handoff ? 1 : 8)) return errorResponse('rate_limited', 'Room is busy', { retryAfter: 5 })
     const pair = new WebSocketPair(),
       challenge = crypto.randomUUID()
     pair[1].serializeAttachment({

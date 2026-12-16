@@ -1,6 +1,6 @@
-import { Address } from '../../auth/helpers.ts'
+import { isAddress } from '../../schema/address.ts'
 import { createLocalStorage } from './local-storage.ts'
-import { createStorageFetch, StorageFetchOptions } from './server.ts'
+import { createStorageFetch, memoryLimiter, type StorageFetchOptions } from './server.ts'
 import { createS3Storage, StorageDriver } from './storage.ts'
 import { maintainStorage } from './usage-store.ts'
 
@@ -50,13 +50,21 @@ export const deviceCheckFromEnv = (env: Env = process.env): ((device: string) =>
   if (!devices.length) throw new Error('STORAGE_DEVICES is required: list permitted device keys, or use "registered" for Asius-registered devices')
   if (devices.length === 1 && devices[0] === 'registered') {
     const origin = secureOrigin(env.REGISTRATION_ORIGIN ?? 'https://api.asius.ai', 'REGISTRATION_ORIGIN')
+    // Positive answers are kept for one minute. A revoked registration stops working within that minute.
+    const known = new Map<string, number>()
     return async (device) => {
-      const response = await fetch(`${origin}/v1/registration/${encodeURIComponent(device)}`, { signal: AbortSignal.timeout(10_000), redirect: 'error' })
+      if ((known.get(device) ?? 0) > Date.now()) return true
+      const response = await fetch(`${origin}/v1/devices/${encodeURIComponent(device)}/registration`, { signal: AbortSignal.timeout(10_000), redirect: 'error' })
       if (!response.ok) throw new Error('Device registration is unavailable')
-      return ((await response.json()) as { registered: boolean }).registered === true
+      const registered = ((await response.json()) as { registered: boolean }).registered === true
+      if (registered) {
+        if (known.size > 10_000) known.clear()
+        known.set(device, Date.now() + 60_000)
+      }
+      return registered
     }
   }
-  const invalid = devices.find((device) => !Address.safeParse(device).success)
+  const invalid = devices.find((device) => !isAddress(device))
   if (invalid) throw new Error(`STORAGE_DEVICES contains an invalid device key: ${invalid}`)
   const allowed = new Set(devices)
   return async (device) => allowed.has(device)
@@ -71,6 +79,9 @@ export const fetchOptionsFromEnv = (env: Env = process.env): StorageFetchOptions
     sharingStoragePublicKey: env.STORAGE_SHARING_STORAGE_PUBLIC_KEY,
     storageLimitBytes: quotaGb === undefined ? undefined : Math.round(quotaGb * 1_000_000_000),
     retentionDays: positive(env, 'STORAGE_RETENTION_DAYS'),
+    ipLimiter: memoryLimiter(600),
+    identityLimiter: memoryLimiter(600),
+    publishedLimiter: memoryLimiter(120),
   }
 }
 

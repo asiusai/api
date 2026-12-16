@@ -1,12 +1,18 @@
+import { errorResponse } from '../../auth/errors.ts'
+
 export type RateLimiter = { limit(options: { key: string }): Promise<{ success: boolean }> }
 
-/** CF-Connecting-IP is supplied by the Worker edge. Never use client-supplied X-Forwarded-For. */
-export async function checkIpLimit(request: Request, limiter: RateLimiter | undefined, category: string): Promise<429 | 503 | undefined> {
-  if (!limiter) return 503
+/** CF-Connecting-IP is supplied by the Worker edge. Never use client-supplied X-Forwarded-For. Returns an error response or undefined. */
+export async function checkIpLimit(request: Request, limiter: RateLimiter | undefined, category: string): Promise<Response | undefined> {
+  return checkLimit(limiter, `${category}:ip:${request.headers.get('cf-connecting-ip') ?? 'unknown'}`)
+}
+
+export async function checkLimit(limiter: RateLimiter | undefined, key: string): Promise<Response | undefined> {
+  if (!limiter) return errorResponse('unavailable', 'Rate limits are unavailable. Please retry.', { retryAfter: 5 })
   try {
-    const { success } = await limiter.limit({ key: `${category}:ip:${request.headers.get('cf-connecting-ip') ?? 'unknown'}` })
-    return success ? undefined : 429
+    if ((await limiter.limit({ key })).success) return undefined
   } catch {
-    return 503
+    return errorResponse('unavailable', 'Rate limits are unavailable. Please retry.', { retryAfter: 5 })
   }
+  return errorResponse('rate_limited', 'Too many requests. Try again shortly.', { retryAfter: 60 })
 }

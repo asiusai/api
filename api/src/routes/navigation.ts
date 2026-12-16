@@ -1,133 +1,172 @@
-import { deviceRegistered } from '../../../auth/registration.ts'
+import { errorResponse } from '../../../auth/errors.ts'
+import { requireRegistered } from '../../../auth/registration.ts'
+import { verifyRequest, type ReplayGuard } from '../../../auth/request-auth.ts'
+import { NAV_TILE_MAX_ZOOM, NavDirections, NavLocation, NavPlace, NavSearchResult, type NavRoute } from '../../../schema/api.ts'
 import type { Env } from '../env.ts'
-import { checkIpLimit } from '../ip-limit.ts'
-import { requestIdentity } from '../request-auth.ts'
-import { standardMapResource } from './map-resources.ts'
+import { checkIpLimit, checkLimit, type RateLimiter } from '../ip-limit.ts'
 
-type Dependencies = Pick<Env, 'MAPBOX_API_TOKEN' | 'REGISTRY' | 'NAV_RATE_LIMITER' | 'MAP_RATE_LIMITER' | 'DEVICE_SEARCH_LIMITER' | 'DEVICE_DIRECTIONS_LIMITER' | 'DEVICE_MAP_LIMITER'> & {
+type Dependencies = Pick<Env, 'MAPBOX_API_TOKEN' | 'REGISTRY' | 'NAV_RATE_LIMITER' | 'MAP_RATE_LIMITER' | 'LOCATE_RATE_LIMITER' | 'DEVICE_SEARCH_LIMITER' | 'DEVICE_DIRECTIONS_LIMITER' | 'DEVICE_MAP_LIMITER'> & {
+  replay: ReplayGuard
   fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
+  now?: number
 }
-const failure = (error: string, status: number) => Response.json({ error }, { status, headers: { 'cache-control': 'no-store', ...(status === 429 ? { 'retry-after': '60' } : {}) } })
-const coordinate = '-?\\d+(?:\\.\\d+)?'
-const directions = new RegExp(`^/directions/v5/mapbox/driving-traffic/(${coordinate}),(${coordinate});(${coordinate}),(${coordinate})$`)
 
-export function mapboxRequest(url: URL): { url: URL; tile: boolean; json: boolean } | undefined {
-  const path = url.pathname.slice('/v1/nav'.length)
-  let target: string
-  let allowed: string[]
-  let tile = false
-  let json = true
-  const route = path.match(directions)
-  const raster = path.match(/^\/maps\/styles\/v1\/mapbox\/(dark-v11|streets-v12)\/tiles\/512\/(\d+)\/(\d+)\/(\d+)$/)
-  const vector = path.match(/^\/maps\/v4\/mapbox\.mapbox-streets-v8\/(\d+)\/(\d+)\/(\d+)\.vector\.pbf$/)
-  const resource = path.startsWith('/maps/') ? standardMapResource(path.slice('/maps'.length)) : undefined
-  if (path === '/search/searchbox/v1/suggest' || /^\/search\/searchbox\/v1\/retrieve\/[a-zA-Z0-9._%=-]{1,512}$/.test(path)) {
-    target = path
-    allowed = ['q', 'session_token', 'proximity', 'limit', 'language']
-    if (path.endsWith('/suggest') && (!url.searchParams.get('q') || url.searchParams.get('q')!.length > 256)) return
-    if (!/^[\w-]{16,64}$/.test(url.searchParams.get('session_token') ?? '')) return
-    const limit = url.searchParams.get('limit')
-    if (limit && (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 10)) return
-  } else if (path === '/search/searchbox/v1/reverse') {
-    target = path
-    allowed = ['latitude', 'longitude', 'types', 'limit']
-    for (const [name, maximum] of [
-      ['latitude', 90],
-      ['longitude', 180],
-    ] as const) {
-      const value = url.searchParams.get(name) ?? ''
-      if (!new RegExp(`^${coordinate}$`).test(value) || Math.abs(Number(value)) > maximum) return
-    }
-    if (url.searchParams.get('types') !== 'place' || url.searchParams.get('limit') !== '1') return
-  } else if (route) {
-    if ([1, 3].some((index) => Math.abs(Number(route[index])) > 180 || Math.abs(Number(route[index + 1])) > 85)) return
-    target = path
-    allowed = ['geometries', 'overview', 'steps', 'banner_instructions', 'alternatives', 'language', 'bearings']
-    if (url.searchParams.get('geometries') !== 'geojson') return
-  } else if (raster || vector) {
-    const indices = raster ? raster.slice(2) : vector!.slice(1)
-    const [zoom, x, y] = indices.map(Number)
-    if (zoom > (raster ? 19 : 16) || x >= 2 ** zoom || y >= 2 ** zoom) return
-    target = path.slice('/maps'.length)
-    allowed = []
-    tile = true
-    json = false
-  } else if (resource) {
-    target = path.slice('/maps'.length)
-    allowed = resource.allowed
-    tile = true
-    json = resource.json
-  } else return
-  const upstream = new URL(`https://api.mapbox.com${target}`)
-  for (const [key, value] of url.searchParams) {
-    if (!allowed.includes(key) || value.length > 512 || upstream.searchParams.has(key)) return
-    upstream.searchParams.set(key, value)
+const MAPBOX = 'https://api.mapbox.com'
+const number = '-?\\d{1,3}(?:\\.\\d{1,17})?'
+const POINT = new RegExp(`^(${number}),(${number})$`)
+const SESSION = /^[\w-]{16,64}$/
+const LANGUAGE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$/
+
+type Target = { url: URL; kind: 'search' | 'place' | 'directions' | 'tile' }
+
+/** A longitude,latitude pair, or undefined. */
+const point = (value: string | null) => {
+  const match = value === null ? null : POINT.exec(value)
+  if (!match) return undefined
+  const [longitude, latitude] = [Number(match[1]), Number(match[2])]
+  return Math.abs(longitude) <= 180 && Math.abs(latitude) <= 85 ? `${longitude},${latitude}` : undefined
+}
+
+/** Maps an Asius navigation request to the provider request. Undefined for an invalid request. */
+export function providerRequest(url: URL): Target | undefined {
+  const query = url.searchParams
+  const allowed = (names: string[]) => [...query.keys()].every((name) => names.includes(name)) && [...query.values()].every((value) => value.length <= 512)
+  const path = url.pathname
+  if (path === '/v1/nav/search') {
+    const q = query.get('q') ?? ''
+    const limit = query.get('limit') ?? '6'
+    const language = query.get('language')
+    const near = query.get('near')
+    if (!allowed(['q', 'session', 'limit', 'language', 'near']) || !q.trim() || q.length > 256 || !SESSION.test(query.get('session') ?? '')) return
+    if (!/^(?:[1-9]|10)$/.test(limit) || (language !== null && !LANGUAGE.test(language)) || (near !== null && !point(near))) return
+    const target = new URL(`${MAPBOX}/search/searchbox/v1/suggest`)
+    target.search = new URLSearchParams({ q, session_token: query.get('session')!, limit, ...(language ? { language } : {}), ...(near ? { proximity: point(near)! } : {}) }).toString()
+    return { url: target, kind: 'search' }
   }
-  if (route) {
-    upstream.searchParams.set('annotations', 'maxspeed')
-    upstream.searchParams.set('overview', 'full')
+  const place = /^\/v1\/nav\/places\/([A-Za-z0-9._%=-]{1,512})$/.exec(path)
+  if (place) {
+    if (!allowed(['session']) || !SESSION.test(query.get('session') ?? '')) return
+    const target = new URL(`${MAPBOX}/search/searchbox/v1/retrieve/${place[1]}`)
+    target.searchParams.set('session_token', query.get('session')!)
+    return { url: target, kind: 'place' }
   }
-  return { url: upstream, tile, json }
+  if (path === '/v1/nav/directions') {
+    const from = point(query.get('from'))
+    const to = point(query.get('to'))
+    const bearing = query.get('bearing')
+    const alternatives = query.get('alternatives') ?? 'false'
+    const language = query.get('language')
+    if (!allowed(['from', 'to', 'bearing', 'alternatives', 'language']) || !from || !to || !['true', 'false'].includes(alternatives)) return
+    if ((bearing !== null && !(/^\d{1,3}$/.test(bearing) && Number(bearing) < 360)) || (language !== null && !LANGUAGE.test(language))) return
+    const target = new URL(`${MAPBOX}/directions/v5/mapbox/driving-traffic/${from};${to}`)
+    target.search = new URLSearchParams({
+      geometries: 'geojson',
+      overview: 'full',
+      steps: 'true',
+      banner_instructions: 'true',
+      annotations: 'maxspeed',
+      alternatives,
+      ...(language ? { language } : {}),
+      ...(bearing !== null ? { bearings: `${bearing},90;` } : {}),
+    }).toString()
+    return { url: target, kind: 'directions' }
+  }
+  const tile = /^\/v1\/nav\/tiles\/(\d{1,2})\/(\d{1,7})\/(\d{1,7})\.pbf$/.exec(path)
+  if (tile) {
+    const [z, x, y] = tile.slice(1).map(Number)
+    if ([...query.keys()].length || z > NAV_TILE_MAX_ZOOM || x >= 2 ** z || y >= 2 ** z) return
+    return { url: new URL(`${MAPBOX}/v4/mapbox.mapbox-streets-v8/${z}/${x}/${y}.vector.pbf`), kind: 'tile' }
+  }
+}
+
+type MapboxText = { text?: unknown; type?: unknown; modifier?: unknown }
+const text = (value: unknown) => (typeof value === 'string' ? value : '')
+const optional = (value: unknown) => (typeof value === 'string' && value ? value : undefined)
+const bannerText = (value: MapboxText | null | undefined) => (value ? { text: text(value.text), type: optional(value.type), modifier: optional(value.modifier) } : null)
+
+/** The Asius response shape. Only these fields reach clients; a provider change maps here. */
+export function mapResponse(kind: Target['kind'], body: any): unknown {
+  if (kind === 'search') {
+    return NavSearchResult.parse({
+      suggestions: (Array.isArray(body?.suggestions) ? body.suggestions : []).slice(0, 10).map((item: any) => ({ id: text(item.mapbox_id), name: text(item.name), address: text(item.full_address) || text(item.place_formatted) })),
+    })
+  }
+  if (kind === 'place') {
+    const feature = body?.features?.[0]
+    const [longitude, latitude] = feature?.geometry?.coordinates ?? []
+    const properties = feature?.properties ?? {}
+    return NavPlace.parse({ id: text(properties.mapbox_id), name: text(properties.name), address: text(properties.full_address) || text(properties.place_formatted), latitude, longitude })
+  }
+  const routes = (Array.isArray(body?.routes) ? body.routes : []).slice(0, 3).map(
+    (route: any): NavRoute => ({
+      distance: route.distance,
+      duration: route.duration,
+      geometry: { coordinates: route.geometry?.coordinates ?? [] },
+      legs: (route.legs ?? []).map((leg: any) => ({
+        steps: (leg.steps ?? []).map((step: any) => ({
+          distance: step.distance,
+          duration: step.duration,
+          name: text(step.name),
+          geometry: { coordinates: step.geometry?.coordinates ?? [] },
+          maneuver: { type: text(step.maneuver?.type), modifier: optional(step.maneuver?.modifier), instruction: text(step.maneuver?.instruction), location: step.maneuver?.location },
+          bannerInstructions: (step.bannerInstructions ?? []).map((banner: any) => ({ distanceAlongGeometry: banner.distanceAlongGeometry, primary: bannerText(banner.primary)!, secondary: bannerText(banner.secondary) })),
+        })),
+        maxspeed: (leg.annotation?.maxspeed ?? []).map((entry: any) =>
+          typeof entry?.speed === 'number' ? Math.round((entry.unit === 'mph' ? entry.speed * 1.609344 : entry.speed) * 10) / 10 : null,
+        ),
+      })),
+    }),
+  )
+  return NavDirections.parse({ routes })
 }
 
 // Coarse location of the caller's network from Cloudflare, about 1 km. The app uses it only
 // to center an empty map before any device position exists. It never reaches a device.
 async function networkLocation(request: Request, dependencies: Dependencies): Promise<Response> {
-  const limited = await checkIpLimit(request, dependencies.NAV_RATE_LIMITER, 'locate')
-  if (limited) return failure(limited === 429 ? 'Too many navigation requests. Try again shortly.' : 'Navigation temporarily unavailable', limited)
+  const limited = await checkIpLimit(request, dependencies.LOCATE_RATE_LIMITER, 'locate')
+  if (limited) return limited
   const cf = (request as Request & { cf?: { latitude?: unknown; longitude?: unknown } }).cf
-  const coordinate = (value: unknown) => typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN
+  const coordinate = (value: unknown) => (typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN)
   const latitude = coordinate(cf?.latitude)
   const longitude = coordinate(cf?.longitude)
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || (latitude === 0 && longitude === 0)) return failure('Location unavailable', 404)
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || (latitude === 0 && longitude === 0)) return errorResponse('not_found', 'Location unavailable')
   const round = (value: number) => Math.round(value * 100) / 100
-  return Response.json({ latitude: round(latitude), longitude: round(longitude) }, { headers: { 'cache-control': 'private, no-store' } })
+  return Response.json(NavLocation.parse({ latitude: round(latitude), longitude: round(longitude) }), { headers: { 'cache-control': 'private, no-store' } })
 }
 
 export async function navigationRequest(request: Request, dependencies: Dependencies): Promise<Response> {
-  if (request.method !== 'GET') return failure('Method not allowed', 405)
+  if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
   const url = new URL(request.url)
   if (url.pathname === '/v1/nav/locate') return networkLocation(request, dependencies)
-  const target = mapboxRequest(url)
-  if (!target) return failure('Invalid navigation request', 400)
-  const range = request.headers.get('range')
-  if (range && (!target.tile || target.json || !/^bytes=\d{1,12}-\d{0,12}$/.test(range))) return failure('Invalid map range', 400)
-  if (!dependencies.MAPBOX_API_TOKEN) return failure('Navigation is not configured', 503)
-  const limited = await checkIpLimit(request, target.tile ? dependencies.MAP_RATE_LIMITER : dependencies.NAV_RATE_LIMITER, target.tile ? 'tiles' : 'routing')
-  if (limited) return failure(limited === 429 ? 'Too many navigation requests. Try again shortly.' : 'Navigation temporarily unavailable', limited)
-  const identity = await requestIdentity(request, 'navigation', 'asius-navigation')
-  if (!identity) return failure('Invalid authorization', 401)
+  const target = providerRequest(url)
+  if (!target) return /^\/v1\/nav\/(search|places\/[^/]+|directions|tiles\/.+)$/.test(url.pathname) ? errorResponse('bad_request', 'Invalid navigation request') : errorResponse('not_found', 'Not found')
+  const tile = target.kind === 'tile'
+  const ipLimited = await checkIpLimit(request, tile ? dependencies.MAP_RATE_LIMITER : dependencies.NAV_RATE_LIMITER, tile ? 'tiles' : 'routing')
+  if (ipLimited) return ipLimited
+  const claims = await verifyRequest(request, new Uint8Array(), { audience: url.origin, replay: dependencies.replay, now: dependencies.now })
+  await requireRegistered(dependencies.REGISTRY, claims.identity)
+  const limiter: RateLimiter = tile ? dependencies.DEVICE_MAP_LIMITER : target.kind === 'directions' ? dependencies.DEVICE_DIRECTIONS_LIMITER : dependencies.DEVICE_SEARCH_LIMITER
+  const deviceLimited = await checkLimit(limiter, `${target.kind}:${claims.identity}`)
+  if (deviceLimited) return deviceLimited
+  const providerToken = dependencies.MAPBOX_API_TOKEN ? await dependencies.MAPBOX_API_TOKEN.get() : ''
+  if (!providerToken) return errorResponse('unavailable', 'Navigation is not configured')
+  target.url.searchParams.set('access_token', providerToken)
+  let upstream: Response
   try {
-    if (!(await deviceRegistered(dependencies.REGISTRY, identity))) return failure('Device registration required', 403)
-    const limiter = target.tile ? dependencies.DEVICE_MAP_LIMITER : target.url.pathname.startsWith('/directions/') ? dependencies.DEVICE_DIRECTIONS_LIMITER : dependencies.DEVICE_SEARCH_LIMITER
-    if (!limiter) return failure('Navigation temporarily unavailable', 503)
-    if (!(await limiter.limit({ key: identity })).success) return failure('Device navigation limit reached. Try again shortly.', 429)
+    upstream = await (dependencies.fetch ?? fetch)(target.url, { redirect: 'manual', signal: AbortSignal.timeout(15000) })
   } catch {
-    return failure('Navigation temporarily unavailable', 503)
+    return errorResponse('upstream_failed', 'Navigation provider unavailable')
   }
+  // Absent tiles are empty. Never forward provider error text, headers, or token-bearing URLs.
+  if (tile && (upstream.status === 204 || upstream.status === 404)) return new Response(null, { status: 204, headers: { 'cache-control': 'private, max-age=3600' } })
+  if (!upstream.ok) {
+    console.warn('navigation.provider_failed', upstream.status)
+    return upstream.status === 429 ? errorResponse('rate_limited', 'Navigation is busy. Try again shortly.', { retryAfter: 30 }) : errorResponse('upstream_failed', 'Navigation provider unavailable')
+  }
+  if (tile) return new Response(upstream.body, { headers: { 'content-type': 'application/vnd.mapbox-vector-tile', 'cache-control': 'private, max-age=3600' } })
   try {
-    const providerToken = await dependencies.MAPBOX_API_TOKEN.get()
-    if (!providerToken) return failure('Navigation is not configured', 503)
-    target.url.searchParams.set('access_token', providerToken)
-    const upstream = await (dependencies.fetch ?? fetch)(target.url, { redirect: 'manual', signal: AbortSignal.timeout(15000), ...(range ? { headers: { range } } : {}) })
-    if (upstream.status === 204 && target.tile && !target.json) return new Response(null, { status: 204, headers: { 'cache-control': 'private, max-age=3600' } })
-    // Sparse 3D/HD tiles use 404 for absent coverage. Let the renderer skip them.
-    if (upstream.status === 404 && target.tile && !target.json) return new Response(null, { status: 404, headers: { 'cache-control': 'private, max-age=300' } })
-    if (!upstream.ok) {
-      console.warn('navigation.provider_failed', upstream.status)
-      return failure(upstream.status === 429 ? 'Navigation is busy. Try again shortly.' : 'Navigation provider unavailable', upstream.status === 429 ? 429 : 502)
-    }
-    const type = upstream.headers.get('content-type') ?? ''
-    if (target.json ? !type.includes('application/json') : !/^(image\/|application\/(x-protobuf|vnd\.mapbox-vector-tile|octet-stream)|model\/gltf-binary)/.test(type)) return failure('Invalid navigation response', 502)
-    // Forward only data and content type. Never expose upstream error text, headers,
-    // redirects, or token-bearing URLs. Search results are not cached.
-    // TileJSON can contain token-bearing URLs. Never send the provider token back.
-    const body = target.tile && target.json ? (await upstream.text()).replaceAll(providerToken, 'pk.asius-proxy') : upstream.body
-    const headers = new Headers({ 'content-type': type, 'cache-control': target.tile ? 'private, max-age=3600' : 'no-store' })
-    if (upstream.status === 206 && upstream.headers.has('content-range')) headers.set('content-range', upstream.headers.get('content-range')!)
-    return new Response(body, { status: upstream.status, headers })
-  } catch (error) {
-    console.warn('navigation.request_failed', error instanceof Error ? error.name : 'unknown')
-    return failure('Navigation provider unavailable', 502)
+    return Response.json(mapResponse(target.kind, await upstream.json()), { headers: { 'cache-control': 'no-store' } })
+  } catch {
+    return errorResponse('upstream_failed', 'Invalid navigation response')
   }
 }

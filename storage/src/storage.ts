@@ -1,4 +1,4 @@
-import { DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS, PresignedUrl, StoredObject } from './schema.ts'
+import { DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS, PresignedUrl, StoredObject } from '../../schema/storage.ts'
 import { createHash } from 'node:crypto'
 
 const textEncoder = new TextEncoder()
@@ -16,14 +16,14 @@ export type PresignPutOptions = {
   ifMatch?: string
   expiresIn?: number
   baseUrl: string
-  object: PresignedUrl['object']
+  path: string
 }
 
 export type PresignGetOptions = {
   key: string
   expiresIn?: number
   baseUrl: string
-  object: PresignedUrl['object']
+  path: string
 }
 
 export type StorageDriver = {
@@ -120,7 +120,7 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     method: 'GET' | 'PUT',
     key: string,
     expiresIn: number,
-    object: PresignedUrl['object'],
+    path: string,
     contentType?: string,
     contentLength?: number,
     checksumSha256?: string,
@@ -169,7 +169,7 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
       url: `${url.origin}${url.pathname}?${canonicalQuery(query)}`,
       headers,
       expiresAt: Date.now() + normalizeExpiresIn(expiresIn) * 1000,
-      object,
+      path,
     }
   }
 
@@ -230,9 +230,9 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     return { objects, cursor: nextCursor }
   }
   return {
-    presignPut: async ({ key, contentType, contentLength, checksumSha256, expiresIn, object, metadata, immutable, ifMatch }) =>
-      presign('PUT', key, normalizeExpiresIn(expiresIn), object, contentType, contentLength, checksumSha256, metadata, immutable, ifMatch),
-    presignGet: async ({ key, expiresIn, object }) => presign('GET', key, normalizeExpiresIn(expiresIn), object),
+    presignPut: async ({ key, contentType, contentLength, checksumSha256, expiresIn, path, metadata, immutable, ifMatch }) =>
+      presign('PUT', key, normalizeExpiresIn(expiresIn), path, contentType, contentLength, checksumSha256, metadata, immutable, ifMatch),
+    presignGet: async ({ key, expiresIn, path }) => presign('GET', key, normalizeExpiresIn(expiresIn), path),
     listPage,
     listNamespaces: async () => {
       const prefixes: string[] = []

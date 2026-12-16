@@ -1,22 +1,45 @@
+import { errorResponse } from '../../../auth/errors.ts'
+import { requireRegistered } from '../../../auth/registration.ts'
+import { verifyRequest, type ReplayGuard } from '../../../auth/request-auth.ts'
+import { IceServer, TurnCredentials } from '../../../schema/api.ts'
 import type { Env } from '../env.ts'
-import { issueTurnCredentials } from './turn-service.ts'
+import { checkIpLimit, checkLimit } from '../ip-limit.ts'
 
-const positiveInteger = (value: string, name: string) => {
-  const parsed = Number(value)
-  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`${name} must be a positive integer`)
-  return parsed
+const CLOUDFLARE_TURN_ORIGIN = 'https://rtc.live.cloudflare.com'
+
+export type TurnDependencies = Pick<Env, 'REGISTRY' | 'TURN_RATE_LIMITER' | 'DEVICE_TURN_LIMITER' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_KEY' | 'TURN_CREDENTIAL_TTL_SECONDS'> & {
+  replay: ReplayGuard
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
+  now?: () => number
 }
 
-export async function turnRequest(request: Request, env: Env) {
-  if (request.method !== 'POST') return Response.json({ error: 'Method not allowed' }, { status: 405, headers: { allow: 'POST, OPTIONS' } })
-  if (request.body && (await request.arrayBuffer()).byteLength) return Response.json({ error: 'Request body must be empty' }, { status: 400 })
-  const result = await issueTurnCredentials(request, {
-    keyId: env.CLOUDFLARE_TURN_KEY_ID,
-    key: await env.CLOUDFLARE_TURN_KEY.get(),
-    rateLimiter: env.TURN_RATE_LIMITER,
-    deviceRateLimiter: env.DEVICE_TURN_LIMITER,
-    registry: env.REGISTRY,
-    credentialTtlSeconds: positiveInteger(env.TURN_CREDENTIAL_TTL_SECONDS, 'TURN_CREDENTIAL_TTL_SECONDS'),
-  })
-  return Response.json(result.body, { status: result.status, headers: { 'cache-control': 'no-store', ...(result.status === 429 ? { 'retry-after': '60' } : {}) } })
+/** `POST /v1/turn/credentials`, signed by a registered device. Empty body. */
+export async function turnRequest(request: Request, dependencies: TurnDependencies) {
+  if (request.method !== 'POST') return errorResponse('method_not_allowed', 'Method not allowed')
+  const body = new Uint8Array(await request.arrayBuffer())
+  if (body.length) return errorResponse('bad_request', 'The request body must be empty')
+  const limited = await checkIpLimit(request, dependencies.TURN_RATE_LIMITER, 'turn')
+  if (limited) return limited
+  const now = dependencies.now ?? (() => Date.now())
+  const claims = await verifyRequest(request, body, { audience: new URL(request.url).origin, replay: dependencies.replay, now: now() })
+  await requireRegistered(dependencies.REGISTRY, claims.identity)
+  const deviceLimited = await checkLimit(dependencies.DEVICE_TURN_LIMITER, claims.identity)
+  if (deviceLimited) return deviceLimited
+  const ttl = Number(dependencies.TURN_CREDENTIAL_TTL_SECONDS)
+  if (!Number.isInteger(ttl) || ttl <= 0) return errorResponse('unavailable', 'TURN is not configured')
+  try {
+    const upstream = await (dependencies.fetch ?? fetch)(`${CLOUDFLARE_TURN_ORIGIN}/v1/turn/keys/${encodeURIComponent(dependencies.CLOUDFLARE_TURN_KEY_ID)}/credentials/generate-ice-servers`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${await dependencies.CLOUDFLARE_TURN_KEY.get()}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ ttl }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!upstream.ok) return errorResponse('upstream_failed', 'TURN credentials unavailable')
+    const iceServers = IceServer.array().min(1).safeParse(((await upstream.json()) as { iceServers?: unknown }).iceServers)
+    if (!iceServers.success) return errorResponse('upstream_failed', 'Invalid TURN credentials response')
+    return Response.json(TurnCredentials.parse({ iceServers: iceServers.data, expiresAt: now() + ttl * 1000 }), { headers: { 'cache-control': 'no-store' } })
+  } catch {
+    return errorResponse('upstream_failed', 'TURN credentials unavailable')
+  }
 }

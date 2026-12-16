@@ -1,13 +1,19 @@
 import { WorkerEntrypoint } from 'cloudflare:workers'
 import { createStorageAdminFetch } from './admin.ts'
-import { createStorageFetch } from './server.ts'
+import { createStorageFetch, type Limiter } from './server.ts'
 import { createS3Storage } from './storage.ts'
 import { maintainStorage } from './usage-store.ts'
 import type { DurableObjectNamespace, SecretsStoreSecret } from '@cloudflare/workers-types'
 import { deviceRecord, deviceRegistered } from '../../auth/registration.ts'
+import { durableReplayGuard } from '../../auth/replay.ts'
 
+type RateLimit = { limit(options: { key: string }): Promise<{ success: boolean }> }
 type StorageWorkerEnv = {
   REGISTRY: DurableObjectNamespace
+  NONCES: DurableObjectNamespace
+  STORAGE_IP_LIMITER: RateLimit
+  STORAGE_IDENTITY_LIMITER: RateLimit
+  STORAGE_PUBLISHED_LIMITER: RateLimit
   STORAGE_S3_ENDPOINT: string
   STORAGE_S3_BUCKET: string
   STORAGE_S3_REGION: string
@@ -18,6 +24,7 @@ type StorageWorkerEnv = {
   STORAGE_PUBLIC_BASE_URL?: string
   STORAGE_SHARING_PUBLIC_KEY?: string
   STORAGE_SHARING_STORAGE_PUBLIC_KEY?: string
+  CF_VERSION_METADATA?: { id: string }
 }
 
 const required = (env: StorageWorkerEnv, name: keyof StorageWorkerEnv) => {
@@ -39,6 +46,11 @@ const storageForEnv = async (env: StorageWorkerEnv) => {
     forcePathStyle: env.STORAGE_S3_FORCE_PATH_STYLE === '1',
   })
 }
+
+const limiter =
+  (binding: RateLimit, scope: string): Limiter =>
+  async (key) =>
+    (await binding.limit({ key: `${scope}:${key}` })).success
 
 /** Operator API (src/admin.ts). It has no public route: only a service binding (Asius Ops) reaches this entrypoint. */
 export class StorageAdmin extends WorkerEntrypoint<StorageWorkerEnv> {
@@ -64,6 +76,11 @@ export default {
       sharingPublicKey: env.STORAGE_SHARING_PUBLIC_KEY,
       sharingStoragePublicKey: env.STORAGE_SHARING_STORAGE_PUBLIC_KEY,
       isRegistered: (device) => deviceRegistered(env.REGISTRY, device),
+      replay: durableReplayGuard(env.NONCES),
+      ipLimiter: limiter(env.STORAGE_IP_LIMITER, 'ip'),
+      identityLimiter: limiter(env.STORAGE_IDENTITY_LIMITER, 'identity'),
+      publishedLimiter: limiter(env.STORAGE_PUBLISHED_LIMITER, 'published'),
+      version: env.CF_VERSION_METADATA?.id,
     })(request)
   },
 }

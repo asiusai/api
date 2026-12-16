@@ -4,6 +4,12 @@
   "license": "MIT",
   "type": "module",
   "packageManager": "bun@1.4.4",
+  "exports": {
+    "./schema": "./schema/index.ts"
+  },
+  "files": [
+    "schema"
+  ],
   "scripts": {
     "dev:api": "wrangler dev --config api/wrangler.jsonc",
     "dev:storage": "STORAGE_DEVICES=registered bun run storage/src/index.ts",

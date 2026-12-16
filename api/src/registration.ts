@@ -1,35 +1,33 @@
 import type { DurableObjectNamespace, DurableObjectState, SecretsStoreSecret } from '@cloudflare/workers-types'
-import { z } from 'zod'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
-import { Address, decodeJWT, verifyJWT } from '../../auth/helpers.ts'
-import { type DeviceRecord, REGISTRATION_REQUIRED, REGISTRATION_TERMS, REGISTRATION_TERMS_URL } from '../../auth/registration.ts'
+import { Address } from '../../schema/address.ts'
+import { DeviceRegistration, RegistrationConfig, RegistrationRequest, StorageHome, StorageHomeWrite } from '../../schema/api.ts'
+import { errorResponse, fail } from '../../auth/errors.ts'
+import { type DeviceRecord, REGISTRATION_REQUIRED, REGISTRATION_TERMS, REGISTRATION_TERMS_URL, registryFetch, registryShard } from '../../auth/registration.ts'
+import { verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
 import { readLimitedBody } from './body.ts'
+import type { RateLimiter } from './ip-limit.ts'
 
 export type RegistrationEnv = {
   REGISTRY: DurableObjectNamespace
-  REGISTRATION_LIMITER: { limit(options: { key: string }): Promise<{ success: boolean }> }
+  REGISTRATION_LIMITER: RateLimiter
+  STORAGE_HOME_LIMITER: RateLimiter
   TURNSTILE_SITE_KEY?: string
   TURNSTILE_SECRET_KEY?: SecretsStoreSecret
   TURNSTILE_HOSTNAMES?: string
 }
-const HardwareSerial = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)
-const Proof = z.object({
-  type: z.literal('service-registration'),
-  aud: z.literal('asius-services'),
-  device: Address,
-  challenge: z.string().regex(/^[a-f0-9]{64}$/),
-  terms: z.literal(REGISTRATION_TERMS),
-  serial: HardwareSerial.optional(),
-  iat: z.number().int(),
-  exp: z.number().int(),
-})
-const Submission = z.object({ proof: z.string().max(16384), token: z.string().min(1).max(2048) }).strict()
 export const DAY_MS = 86_400_000
+const LEGACY_OBJECT = 'devices'
+const DAILY_OBJECT = 'daily'
 type Daily = { day: number; total: number; ips: Record<string, number> }
 type RegisteredDevice = { registeredAt: number; terms: string; serial?: string; storage?: string; storageIssuedAt?: number }
+const json = <T>(response: Response) => response.json() as Promise<T>
 
-/** A single, strongly consistent object commits both daily limits and the device together. */
+/**
+ * One object per shard (`devices:<n>`) holds the records of its devices. The object `daily` holds the daily
+ * registration limits. The retired single object `devices` is read once per shard to copy its records.
+ */
 export class DeviceRegistry {
   constructor(
     private ctx: DurableObjectState,
@@ -37,153 +35,195 @@ export class DeviceRegistry {
   ) {}
 
   async fetch(request: Request): Promise<Response> {
-    const path = new URL(request.url).pathname
-    if (request.method === 'GET' && path.startsWith('/device/')) {
-      const device = path.slice('/device/'.length)
-      if (!Address.safeParse(device).success) return Response.json({ error: 'Invalid device key' }, { status: 400 })
-      const saved = await this.ctx.storage.get<RegisteredDevice>(`device:${device}`)
-      return Response.json({ registered: !!saved })
+    const url = new URL(request.url)
+    const path = url.pathname
+    if (path === '/export') {
+      // The retired single object: the records of one shard. Shards call it once.
+      const shard = Number(url.searchParams.get('shard'))
+      const records = await this.ctx.storage.list<RegisteredDevice>({ prefix: 'device:' })
+      return Response.json(Object.fromEntries([...records].filter(([key]) => registryShard(key.slice('device:'.length)) === shard)))
     }
-    // The full record, for the storage operator API (deviceRecord). No public route forwards here: registrationRequest forwards only /device/ and /register.
-    if (request.method === 'GET' && path.startsWith('/record/')) {
-      const device = path.slice('/record/'.length)
-      if (!Address.safeParse(device).success) return Response.json({ error: 'Invalid device key' }, { status: 400 })
-      const saved = await this.ctx.storage.get<RegisteredDevice>(`device:${device}`)
+    if (path === '/daily') return this.daily(request)
+    const shard = Number(url.searchParams.get('shard') ?? -1)
+    const [, kind, device] = /^\/(device|record|storage|register)\/(.+)$/.exec(path) ?? []
+    if (!kind || !Address.safeParse(device).success) return errorResponse('not_found', 'Not found')
+    if (shard !== registryShard(device)) return errorResponse('bad_request', 'Wrong registry shard')
+    await this.adopt(shard)
+    const key = `device:${device}`
+    const saved = await this.ctx.storage.get<RegisteredDevice>(key)
+    if (kind === 'device') return Response.json({ registered: !!saved })
+    if (kind === 'record') {
       const record: DeviceRecord | null = saved
-        ? {
-            registeredAt: saved.registeredAt,
-            terms: saved.terms,
-            serial: saved.serial ?? null,
-            storage: saved.storage ?? null,
-            storageUpdatedAt: saved.storageIssuedAt === undefined ? null : saved.storageIssuedAt * 1000,
-          }
+        ? { registeredAt: saved.registeredAt, terms: saved.terms, serial: saved.serial ?? null, storage: saved.storage ?? null, storageUpdatedAt: saved.storageIssuedAt === undefined ? null : saved.storageIssuedAt * 1000 }
         : null
       return Response.json({ record })
     }
-    if (path.startsWith('/storage/')) return this.storageHome(request, path.slice('/storage/'.length))
-    if (path !== '/register' || request.method !== 'POST') return new Response('Not found', { status: 404 })
-    const ip = request.headers.get('X-Registration-IP')
-    if (!ip) return Response.json({ error: 'Client address unavailable' }, { status: 503 })
-    let body: z.infer<typeof Submission>
-    let proof: z.infer<typeof Proof>
-    try {
-      body = Submission.parse(await request.json())
-      const decoded = Proof.parse(decodeJWT(body.proof))
-      proof = Proof.parse(await verifyJWT(body.proof, decoded.device))
-      const now = Math.floor(Date.now() / 1000)
-      if (proof.iat > now + 30 || proof.iat < now - 300 || proof.exp <= now || proof.exp > proof.iat + 300) throw new Error('Expired proof')
-    } catch {
-      return Response.json({ error: 'Invalid or expired device proof. Please retry.' }, { status: 401 })
+    if (kind === 'register') {
+      if (saved) return Response.json({ created: false })
+      const { terms } = (await request.json()) as { terms: string }
+      await this.ctx.storage.put(key, { registeredAt: Date.now(), terms } satisfies RegisteredDevice)
+      return Response.json({ created: true })
     }
-    const key = `device:${proof.device}`
-    if (await this.ctx.storage.get(key)) return Response.json({ registered: true, created: false })
-    if (!this.env.TURNSTILE_SECRET_KEY || !this.env.TURNSTILE_HOSTNAMES) return Response.json({ error: 'Service activation is not configured' }, { status: 503 })
-    // Check before Siteverify to avoid consuming a challenge when today's allowance is exhausted.
-    const limit = this.limited(await this.ctx.storage.get<Daily>('daily'), ip, Date.now())
+    if (request.method === 'GET') {
+      return saved?.storage !== undefined ? Response.json({ storage: saved.storage, updatedAt: saved.storageIssuedAt! * 1000 }) : errorResponse('not_found', 'This device has no storage server')
+    }
+    // PUT storage. The caller verified the device signature. An older signature cannot replace a newer pointer.
+    const update = (await request.json()) as { storage: string; issuedAt: number }
+    if (!saved) return errorResponse('registration_required', REGISTRATION_REQUIRED)
+    if (saved.storageIssuedAt !== undefined && (update.issuedAt < saved.storageIssuedAt || (update.issuedAt === saved.storageIssuedAt && update.storage !== saved.storage)))
+      return errorResponse('conflict', 'A newer storage selection exists')
+    await this.ctx.storage.put(key, { ...saved, storage: update.storage, storageIssuedAt: update.issuedAt } satisfies RegisteredDevice)
+    return Response.json({ storage: update.storage })
+  }
+
+  /** Copies this shard's records from the retired single object once. */
+  private async adopt(shard: number) {
+    if (await this.ctx.storage.get('adopted')) return
+    const legacy = this.env.REGISTRY.get(this.env.REGISTRY.idFromName(LEGACY_OBJECT))
+    const response = (await legacy.fetch(`https://registry/export?shard=${shard}`)) as unknown as Response
+    if (!response.ok) throw new Error('Registry adoption failed')
+    const records = await json<Record<string, RegisteredDevice>>(response)
+    // adopt() runs before any write of this shard, so no record here is newer than the copy.
+    for (let entries = Object.entries(records); entries.length; entries = entries.slice(128)) await this.ctx.storage.put(Object.fromEntries(entries.slice(0, 128)))
+    await this.ctx.storage.put('adopted', true)
+  }
+
+  // The daily limits and the Turnstile check, before any record is written.
+  private async daily(request: Request) {
+    const { ip, token } = (await request.json()) as { ip: string; token: string }
+    if (!this.env.TURNSTILE_SECRET_KEY || !this.env.TURNSTILE_HOSTNAMES) return errorResponse('unavailable', 'Service activation is not configured')
+    const now = Date.now()
+    const limit = limitResponse(await this.ctx.storage.get<Daily>('daily'), ip, now)
     if (limit) return limit
     try {
       const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         signal: AbortSignal.timeout(10_000),
-        body: JSON.stringify({ secret: await this.env.TURNSTILE_SECRET_KEY.get(), response: body.token, remoteip: ip }),
+        body: JSON.stringify({ secret: await this.env.TURNSTILE_SECRET_KEY.get(), response: token, remoteip: ip }),
       })
       if (!response.ok) throw new Error('Verification unavailable')
-      const verified = (await response.json()) as { success?: boolean; hostname?: string; action?: string; cdata?: string }
-      if (
-        !verified.success ||
-        verified.action !== 'register-device' ||
-        verified.cdata !== proof.challenge ||
-        !this.env.TURNSTILE_HOSTNAMES.split(',')
-          .map((value) => value.trim())
-          .includes(verified.hostname ?? '')
-      ) {
-        return Response.json({ error: 'Verification failed. Please retry.' }, { status: 403 })
-      }
+      const verified = (await response.json()) as { success?: boolean; hostname?: string; action?: string }
+      const hostnames = this.env.TURNSTILE_HOSTNAMES.split(',').map((value) => value.trim())
+      if (!verified.success || verified.action !== 'register-device' || !hostnames.includes(verified.hostname ?? '')) return errorResponse('forbidden', 'Verification failed. Please retry.')
     } catch {
-      return Response.json({ error: 'Verification is unavailable. Please retry.' }, { status: 503 })
+      return errorResponse('unavailable', 'Verification is unavailable. Please retry.')
     }
-    // Store only a daily address hash, never the address itself. Old counters are replaced each UTC day.
-    return this.ctx.storage.transaction(async (storage) => {
-      const now = Date.now(),
-        day = Math.floor(now / DAY_MS)
-      const ipHash = addressHash(ip, day)
-      if (await storage.get(key)) return Response.json({ registered: true, created: false })
-      const stored = await storage.get<Daily>('daily')
-      const daily = stored?.day === day ? stored : { day, total: 0, ips: {} }
-      const limited = limitResponse(daily, ipHash, now)
-      if (limited) return limited
-      daily.total++
-      daily.ips[ipHash] = (daily.ips[ipHash] ?? 0) + 1
-      const device: RegisteredDevice = {
-        registeredAt: now,
-        terms: proof.terms,
-        ...(proof.serial ? { serial: proof.serial } : {}),
-      }
-      await storage.put({ daily, [key]: device })
-      return Response.json({ registered: true, created: true }, { status: 201 })
-    })
-  }
-
-  // Callers verify the device proof. Older proofs cannot replace a newer pointer.
-  private async storageHome(request: Request, device: string) {
-    if (!Address.safeParse(device).success) return Response.json({ error: 'Invalid device key' }, { status: 400 })
-    const key = `device:${device}`
-    if (request.method === 'GET') {
-      const saved = await this.ctx.storage.get<RegisteredDevice>(key)
-      return saved?.storage !== undefined ? Response.json({ storage: saved.storage, updatedAt: saved.storageIssuedAt! * 1000 }) : Response.json({ error: 'No public storage for this device' }, { status: 404 })
-    }
-    if (request.method !== 'PUT') return new Response('Not found', { status: 404 })
-    const update = z.object({ storage: z.string().max(256), issuedAt: z.number().int() }).parse(await request.json())
-    return this.ctx.storage.transaction(async (storage) => {
-      const saved = await storage.get<RegisteredDevice>(key)
-      if (!saved) return Response.json({ error: REGISTRATION_REQUIRED }, { status: 403 })
-      if (saved.storageIssuedAt !== undefined && (update.issuedAt < saved.storageIssuedAt || (update.issuedAt === saved.storageIssuedAt && update.storage !== saved.storage)))
-        return Response.json({ error: 'A newer storage selection exists' }, { status: 409 })
-      await storage.put({ [key]: { ...saved, storage: update.storage, storageIssuedAt: update.issuedAt } satisfies RegisteredDevice })
-      return Response.json({ storage: update.storage })
-    })
-  }
-
-  private limited(daily: Daily | undefined, ip: string, now: number) {
-    const day = Math.floor(now / DAY_MS)
-    return daily?.day === day ? limitResponse(daily, addressHash(ip, day), now) : undefined
+    // Store only a daily address hash, never the address. Old counters are replaced each UTC day.
+    const day = Math.floor(Date.now() / DAY_MS)
+    const stored = await this.ctx.storage.get<Daily>('daily')
+    const daily = stored?.day === day ? stored : { day, total: 0, ips: {} }
+    const limited = limitResponse(daily, ip, Date.now())
+    if (limited) return limited
+    daily.total++
+    daily.ips[addressHash(ip, day)] = (daily.ips[addressHash(ip, day)] ?? 0) + 1
+    await this.ctx.storage.put('daily', daily)
+    return Response.json({ ok: true })
   }
 }
 
 const addressHash = (ip: string, day: number) => bytesToHex(sha256(new TextEncoder().encode(`${day}:${ip}`)))
-const limitResponse = (daily: Daily, ipHash: string, now: number) => {
-  if (daily.total < 100 && (daily.ips[ipHash] ?? 0) < 10) return undefined
-  const retry = Math.max(1, Math.ceil(((Math.floor(now / DAY_MS) + 1) * DAY_MS - now) / 1000))
-  return Response.json({ error: 'The daily device registration limit has been reached. Try again after midnight UTC.' }, { status: 429, headers: { 'retry-after': String(retry) } })
+const limitResponse = (daily: Daily | undefined, ip: string, now: number) => {
+  const day = Math.floor(now / DAY_MS)
+  if (daily?.day !== day || (daily.total < 100 && (daily.ips[addressHash(ip, day)] ?? 0) < 10)) return undefined
+  const retryAfter = Math.max(1, Math.ceil(((day + 1) * DAY_MS - now) / 1000))
+  return errorResponse('rate_limited', 'The daily device registration limit has been reached. Try again after midnight UTC.', { retryAfter })
 }
 
-export async function registrationRequest(request: Request, env: RegistrationEnv): Promise<Response> {
-  const url = new URL(request.url)
-  const headers = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-expose-headers': 'retry-after', 'cache-control': 'no-store' }
-  const respond = async (response: Pick<Response, 'status' | 'text'> & { headers: Iterable<[string, string]> }) =>
-    new Response(response.status === 204 ? null : await response.text(), { status: response.status, headers: { ...Object.fromEntries(response.headers), ...headers } })
-  if (request.method === 'OPTIONS') return respond(new Response(null, { status: 204 }))
-  if (url.pathname === '/v1/registration/verify' && request.method === 'GET') return verificationPage(url, env)
-  if (url.pathname === '/v1/registration/config' && request.method === 'GET')
-    return respond(Response.json({ configured: !!env.TURNSTILE_SITE_KEY && !!env.TURNSTILE_SECRET_KEY && !!env.TURNSTILE_HOSTNAMES, terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
-  const device = /^\/v1\/registration\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(url.pathname)?.[1]
-  const registry = env.REGISTRY.get(env.REGISTRY.idFromName('devices'))
-  if (device && request.method === 'GET') return respond(await registry.fetch(`https://registry/device/${device}`))
-  if (url.pathname !== '/v1/registration' || request.method !== 'POST') return respond(new Response('Not found', { status: 404 }))
-  const ip = request.headers.get('CF-Connecting-IP')
-  if (!ip) return respond(Response.json({ error: 'Client address unavailable' }, { status: 503 }))
-  if (!env.REGISTRATION_LIMITER) return respond(Response.json({ error: 'Registration is unavailable' }, { status: 503 }))
-  if (!(await env.REGISTRATION_LIMITER.limit({ key: ip })).success) return respond(Response.json({ error: 'Too many registration attempts. Try again in one minute.' }, { status: 429, headers: { 'retry-after': '60' } }))
-  if (!request.body) return respond(new Response('Missing body', { status: 400 }))
-  const body = await readLimitedBody(request, 18432)
-  if (!body) return respond(new Response('Request too large', { status: 413 }))
-  return respond(await registry.fetch('https://registry/register', { method: 'POST', headers: { 'X-Registration-IP': ip, 'content-type': 'application/json' }, body }))
+const shardFetch = (env: RegistrationEnv, kind: string, device: string, init?: RequestInit) => registryFetch(env.REGISTRY, kind, device, init)
+
+/** Forwards a registry reply. Registry failures become `unavailable`. */
+const forward = async (response: Response, cache?: string) => {
+  if (response.status >= 500) return errorResponse('unavailable', 'Device registration is unavailable. Please retry.', { retryAfter: 5 })
+  const headers = new Headers(response.headers)
+  headers.set('content-type', 'application/json')
+  if (cache && response.ok) headers.set('cache-control', cache)
+  return new Response(response.body, { status: response.status, headers })
 }
+
+const limited = async (limiter: RateLimiter, key: string) => {
+  try {
+    return !(await limiter.limit({ key })).success
+  } catch {
+    return fail('unavailable', 'Rate limits are unavailable. Please retry.', { retryAfter: 5 })
+  }
+}
+
+/** Returns the canonical https origin, an empty string for disabled storage, or undefined. */
+export function storageOrigin(value: unknown) {
+  if (value === '') return ''
+  if (typeof value !== 'string' || value.length > 256 || /[\s\\?#@]/.test(value)) return undefined
+  try {
+    const url = new URL(value)
+    return url.protocol === 'https:' && url.hostname && url.pathname === '/' && !url.search && !url.hash ? url.origin : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export const DEVICE_PATH = /^\/v1\/devices\/([^/]+)\/(registration|storage)$/
+export const MAX_REGISTRATION_BODY = 16 * 1024
+
+/**
+ * Registration and storage pointer routes. `/v1/registration/config`, `/v1/registration/verify`,
+ * and `/v1/devices/<address>/{registration,storage}`.
+ */
+export async function deviceRequest(request: Request, env: RegistrationEnv, replay: ReplayGuard, now = Date.now()): Promise<Response> {
+  const url = new URL(request.url)
+  if (url.pathname === '/v1/registration/verify' && request.method === 'GET') return verificationPage(url, env)
+  if (url.pathname === '/v1/registration/config') {
+    if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
+    return Response.json(RegistrationConfig.parse({ configured: !!env.TURNSTILE_SITE_KEY && !!env.TURNSTILE_SECRET_KEY && !!env.TURNSTILE_HOSTNAMES, terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
+  }
+  const [, device, resource] = DEVICE_PATH.exec(url.pathname) ?? []
+  if (!device) return errorResponse('not_found', 'Not found')
+  if (!Address.safeParse(device).success) return errorResponse('bad_request', 'Invalid device address')
+  if (request.method === 'GET') {
+    if (resource === 'registration') return forward(await shardFetch(env, 'device', device))
+    const response = await shardFetch(env, 'storage', device)
+    return response.ok ? Response.json(StorageHome.parse(await response.json()), { headers: { 'cache-control': 'public, max-age=60' } }) : forward(response)
+  }
+  if (request.method !== (resource === 'registration' ? 'POST' : 'PUT')) return errorResponse('method_not_allowed', 'Method not allowed')
+  const ip = request.headers.get('cf-connecting-ip')
+  if (!ip) return errorResponse('unavailable', 'Client address unavailable')
+  if (await limited(resource === 'registration' ? env.REGISTRATION_LIMITER : env.STORAGE_HOME_LIMITER, ip)) return errorResponse('rate_limited', 'Too many requests. Try again in one minute.', { retryAfter: 60 })
+  const body = await readLimitedBody(request, MAX_REGISTRATION_BODY)
+  if (!body) return errorResponse('payload_too_large', 'Request too large')
+  const claims = await verifyRequest(request, body, { audience: url.origin, replay, now })
+  if (claims.identity !== device) return errorResponse('forbidden', 'Only the device can change its registration')
+  let value: unknown
+  try {
+    value = JSON.parse(new TextDecoder().decode(body))
+  } catch {
+    return errorResponse('invalid_json', 'Invalid JSON')
+  }
+  if (resource === 'storage') {
+    const write = StorageHomeWrite.safeParse(value)
+    const storage = write.success ? storageOrigin(write.data.storage) : undefined
+    if (storage === undefined) return errorResponse('bad_request', 'Invalid storage origin')
+    return forward(await shardFetch(env, 'storage', device, { method: 'PUT', body: JSON.stringify({ storage, issuedAt: claims.iat }) }))
+  }
+  const registration = RegistrationRequest.safeParse(value)
+  if (!registration.success) return errorResponse('bad_request', 'Invalid registration request')
+  if (registration.data.terms !== REGISTRATION_TERMS) return errorResponse('bad_request', 'The Asius terms changed. Update the app and the device.')
+  const status = await shardFetch(env, 'device', device)
+  if (!status.ok) return forward(status)
+  if ((await json<{ registered: boolean }>(status)).registered) return Response.json(DeviceRegistration.parse({ registered: true, created: false }))
+  // Turnstile token: a header, because the device signs the body. To be replaced by the factory certificate.
+  const token = request.headers.get('asius-turnstile-token') ?? ''
+  if (!token || token.length > 2048) return errorResponse('forbidden', 'Verification required')
+  const daily = (await env.REGISTRY.get(env.REGISTRY.idFromName(DAILY_OBJECT)).fetch('https://registry/daily', { method: 'POST', body: JSON.stringify({ ip, token }) })) as unknown as Response
+  if (!daily.ok) return forward(daily)
+  const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms }) })
+  if (!created.ok) return forward(created)
+  const result = await json<{ created: boolean }>(created)
+  return Response.json(DeviceRegistration.parse({ registered: true, created: result.created }), { status: result.created ? 201 : 200 })
+}
+
 
 function verificationPage(url: URL, env: RegistrationEnv) {
   const challenge = url.searchParams.get('challenge') ?? ''
-  if (!/^[a-f0-9]{64}$/.test(challenge) || !env.TURNSTILE_SITE_KEY) return new Response('Verification is unavailable', { status: 503 })
+  if (!/^[a-f0-9]{64}$/.test(challenge) || !env.TURNSTILE_SITE_KEY) return errorResponse('unavailable', 'Verification is unavailable')
   const nonce = crypto.randomUUID()
   const siteKey = JSON.stringify(env.TURNSTILE_SITE_KEY).replaceAll('<', '\\u003c')
   return new Response(

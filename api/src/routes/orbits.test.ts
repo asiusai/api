@@ -1,10 +1,9 @@
 import { expect, spyOn, test } from 'bun:test'
-import { handleRequest } from '../app.ts'
 import type { Env } from '../env.ts'
 import { loadOrbits, orbitMessage, orbitsRequest, RinexParser } from './orbits.ts'
 
 const now = Date.UTC(2026, 11, 7, 14, 30)
-const env = { NAV_RATE_LIMITER: { limit: async () => ({ success: true }) } } as unknown as Env
+const env = { GNSS_RATE_LIMITER: { limit: async () => ({ success: true }) } } as unknown as Env
 const number = (value: number) => value.toExponential(12).padStart(19)
 const record = (satellite: number, hour: number, sqrtA = 5153.6) => {
   const rows = [
@@ -60,14 +59,15 @@ test('fails when the source is down, damaged, or old', async () => {
 })
 
 test('serves cacheable public data and a short-lived failure', async () => {
-  const request = new Request('https://api.asius.ai/v1/gnss/orbits')
+  const request = new Request('https://api.asius.ai/v1/gnss/ubx-mga-gps-eph')
   const good = await orbitsRequest(request, env, async () => new Uint8Array(76))
-  expect([good.status, good.headers.get('cache-control')]).toEqual([200, 'public, max-age=1800'])
+  expect([good.status, good.headers.get('cache-control'), good.headers.get('content-type')]).toEqual([200, 'public, max-age=1800', 'application/vnd.u-blox.ubx'])
   const error = spyOn(console, 'error').mockImplementation(() => {})
   const bad = await orbitsRequest(request, env, async () => Promise.reject(new Error('down')))
   error.mockRestore()
   expect([bad.status, bad.headers.get('cache-control')]).toEqual([503, 'public, max-age=60'])
-  expect((await handleRequest(new Request(request, { method: 'POST' }), env)).status).toBe(405)
-  const busy = { NAV_RATE_LIMITER: { limit: async () => ({ success: false }) } } as unknown as Env
-  expect((await handleRequest(request, busy)).status).toBe(429)
+  expect(await bad.json()).toEqual({ error: { code: 'unavailable', message: 'Orbits are unavailable', retryAfter: 600 } })
+  expect((await orbitsRequest(new Request(request, { method: 'POST' }), env)).status).toBe(405)
+  const busy = { GNSS_RATE_LIMITER: { limit: async () => ({ success: false }) } } as unknown as Env
+  expect((await orbitsRequest(request, busy)).status).toBe(429)
 })

@@ -14,9 +14,9 @@ export type RegistrationStatus = z.infer<typeof RegistrationStatus>
 
 /**
  * `POST /v1/devices/<address>/registration`, signed by the device. The device builds this body.
- * `factoryCertificate` is the factory signature of the device key (added by the factory registration change).
+ * `factoryCertificate` is the factory signature of the device key (required by the API).
  */
-export const RegistrationRequest = z.object({ terms: z.string().max(64), factoryCertificate: z.string().max(16384).optional() }).strict()
+export const RegistrationRequest = z.object({ terms: z.string().max(64), factoryCertificate: z.string().max(16384).nullable().optional() }).strict()
 export type RegistrationRequest = z.infer<typeof RegistrationRequest>
 export const DeviceRegistration = z.object({ registered: z.literal(true), created: z.boolean() })
 export type DeviceRegistration = z.infer<typeof DeviceRegistration>

@@ -15,7 +15,7 @@ export { RequestNonces } from '../../auth/replay.ts'
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PUT, OPTIONS',
-  'access-control-allow-headers': 'authorization, content-type, asius-turnstile-token',
+  'access-control-allow-headers': 'authorization, content-type',
   'access-control-expose-headers': 'retry-after, x-request-id',
   'access-control-max-age': '86400',
 }

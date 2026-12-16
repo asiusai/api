@@ -1,6 +1,4 @@
-import type { DurableObjectNamespace, DurableObjectState, SecretsStoreSecret } from '@cloudflare/workers-types'
-import { sha256 } from '@noble/hashes/sha2.js'
-import { bytesToHex } from '@noble/hashes/utils.js'
+import type { DurableObjectNamespace, DurableObjectState } from '@cloudflare/workers-types'
 import { Address } from '../../schema/address.ts'
 import { DeviceRegistration, RegistrationConfig, RegistrationRequest, StorageHome, StorageHomeWrite } from '../../schema/api.ts'
 import { errorResponse, fail } from '../../auth/errors.ts'
@@ -14,21 +12,15 @@ export type RegistrationEnv = {
   REGISTRY: DurableObjectNamespace
   REGISTRATION_LIMITER: RateLimiter
   STORAGE_HOME_LIMITER: RateLimiter
-  TURNSTILE_SITE_KEY?: string
-  TURNSTILE_SECRET_KEY?: SecretsStoreSecret
-  TURNSTILE_HOSTNAMES?: string
   FACTORY_PUBLIC_KEYS?: string
 }
-export const DAY_MS = 86_400_000
 const LEGACY_OBJECT = 'devices'
-const DAILY_OBJECT = 'daily'
-type Daily = { day: number; total: number; ips: Record<string, number> }
 type RegisteredDevice = { registeredAt: number; terms: string; serial?: string; storage?: string; storageIssuedAt?: number }
 const json = <T>(response: Response) => response.json() as Promise<T>
 
 /**
- * One object per shard (`devices:<n>`) holds the records of its devices. The object `daily` holds the daily
- * registration limits. The retired single object `devices` is read once per shard to copy its records.
+ * One object per shard (`devices:<n>`) holds the records of its devices.
+ * The retired single object `devices` is read once per shard to copy its records.
  */
 export class DeviceRegistry {
   constructor(
@@ -45,7 +37,6 @@ export class DeviceRegistry {
       const records = await this.ctx.storage.list<RegisteredDevice>({ prefix: 'device:' })
       return Response.json(Object.fromEntries([...records].filter(([key]) => registryShard(key.slice('device:'.length)) === shard)))
     }
-    if (path === '/daily') return this.daily(request)
     const shard = Number(url.searchParams.get('shard') ?? -1)
     const [, kind, device] = /^\/(device|record|storage|register)\/(.+)$/.exec(path) ?? []
     if (!kind || !Address.safeParse(device).success) return errorResponse('not_found', 'Not found')
@@ -89,47 +80,6 @@ export class DeviceRegistry {
     for (let entries = Object.entries(records); entries.length; entries = entries.slice(128)) await this.ctx.storage.put(Object.fromEntries(entries.slice(0, 128)))
     await this.ctx.storage.put('adopted', true)
   }
-
-  // The daily limits and the Turnstile check, before any record is written.
-  private async daily(request: Request) {
-    const { ip, token } = (await request.json()) as { ip: string; token: string }
-    if (!this.env.TURNSTILE_SECRET_KEY || !this.env.TURNSTILE_HOSTNAMES) return errorResponse('unavailable', 'Service activation is not configured')
-    const now = Date.now()
-    const limit = limitResponse(await this.ctx.storage.get<Daily>('daily'), ip, now)
-    if (limit) return limit
-    try {
-      const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        signal: AbortSignal.timeout(10_000),
-        body: JSON.stringify({ secret: await this.env.TURNSTILE_SECRET_KEY.get(), response: token, remoteip: ip }),
-      })
-      if (!response.ok) throw new Error('Verification unavailable')
-      const verified = (await response.json()) as { success?: boolean; hostname?: string; action?: string }
-      const hostnames = this.env.TURNSTILE_HOSTNAMES.split(',').map((value) => value.trim())
-      if (!verified.success || verified.action !== 'register-device' || !hostnames.includes(verified.hostname ?? '')) return errorResponse('forbidden', 'Verification failed. Please retry.')
-    } catch {
-      return errorResponse('unavailable', 'Verification is unavailable. Please retry.')
-    }
-    // Store only a daily address hash, never the address. Old counters are replaced each UTC day.
-    const day = Math.floor(Date.now() / DAY_MS)
-    const stored = await this.ctx.storage.get<Daily>('daily')
-    const daily = stored?.day === day ? stored : { day, total: 0, ips: {} }
-    const limited = limitResponse(daily, ip, Date.now())
-    if (limited) return limited
-    daily.total++
-    daily.ips[addressHash(ip, day)] = (daily.ips[addressHash(ip, day)] ?? 0) + 1
-    await this.ctx.storage.put('daily', daily)
-    return Response.json({ ok: true })
-  }
-}
-
-const addressHash = (ip: string, day: number) => bytesToHex(sha256(new TextEncoder().encode(`${day}:${ip}`)))
-const limitResponse = (daily: Daily | undefined, ip: string, now: number) => {
-  const day = Math.floor(now / DAY_MS)
-  if (daily?.day !== day || (daily.total < 100 && (daily.ips[addressHash(ip, day)] ?? 0) < 10)) return undefined
-  const retryAfter = Math.max(1, Math.ceil(((day + 1) * DAY_MS - now) / 1000))
-  return errorResponse('rate_limited', 'The daily device registration limit has been reached. Try again after midnight UTC.', { retryAfter })
 }
 
 const shardFetch = (env: RegistrationEnv, kind: string, device: string, init?: RequestInit) => registryFetch(env.REGISTRY, kind, device, init)
@@ -167,15 +117,14 @@ export const DEVICE_PATH = /^\/v1\/devices\/([^/]+)\/(registration|storage)$/
 export const MAX_REGISTRATION_BODY = 16 * 1024
 
 /**
- * Registration and storage pointer routes. `/v1/registration/config`, `/v1/registration/verify`,
+ * Registration and storage pointer routes: `/v1/registration/config`
  * and `/v1/devices/<address>/{registration,storage}`.
  */
 export async function deviceRequest(request: Request, env: RegistrationEnv, replay: ReplayGuard, now = Date.now()): Promise<Response> {
   const url = new URL(request.url)
-  if (url.pathname === '/v1/registration/verify' && request.method === 'GET') return verificationPage(url, env)
   if (url.pathname === '/v1/registration/config') {
     if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
-    return Response.json(RegistrationConfig.parse({ configured: !!env.TURNSTILE_SITE_KEY && !!env.TURNSTILE_SECRET_KEY && !!env.TURNSTILE_HOSTNAMES, terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
+    return Response.json(RegistrationConfig.parse({ configured: Boolean(env.FACTORY_PUBLIC_KEYS?.trim()), terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
   }
   const [, device, resource] = DEVICE_PATH.exec(url.pathname) ?? []
   if (!device) return errorResponse('not_found', 'Not found')
@@ -208,42 +157,15 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   const registration = RegistrationRequest.safeParse(value)
   if (!registration.success) return errorResponse('bad_request', 'Invalid registration request')
   if (registration.data.terms !== REGISTRATION_TERMS) return errorResponse('bad_request', 'The Asius terms changed. Update the app and the device.')
-  // The factory certificate binds the device key to its hardware serial.
-  let serial: string | undefined
-  if (registration.data.factoryCertificate !== undefined) {
-    const certificate = checkDeviceCertificate(registration.data.factoryCertificate, device, env.FACTORY_PUBLIC_KEYS)
-    if (!certificate.ok) return errorResponse(certificate.code, certificate.message)
-    serial = certificate.serial
-  }
   const status = await shardFetch(env, 'device', device)
   if (!status.ok) return forward(status)
   if ((await json<{ registered: boolean }>(status)).registered) return Response.json(DeviceRegistration.parse({ registered: true, created: false }))
-  // Turnstile token: a header, because the device signs the body. To be replaced by the factory certificate.
-  const token = request.headers.get('asius-turnstile-token') ?? ''
-  if (!token || token.length > 2048) return errorResponse('forbidden', 'Verification required')
-  const daily = (await env.REGISTRY.get(env.REGISTRY.idFromName(DAILY_OBJECT)).fetch('https://registry/daily', { method: 'POST', body: JSON.stringify({ ip, token }) })) as unknown as Response
-  if (!daily.ok) return forward(daily)
-  const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms, serial }) })
+  if (!env.FACTORY_PUBLIC_KEYS?.trim()) return errorResponse('unavailable', 'Device registration is not configured')
+  // Every new device registration requires a valid factory certificate bound to its address.
+  const certificate = checkDeviceCertificate(registration.data.factoryCertificate, device, env.FACTORY_PUBLIC_KEYS)
+  if (!certificate.ok) return errorResponse(certificate.code, certificate.message)
+  const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms, serial: certificate.serial }) })
   if (!created.ok) return forward(created)
   const result = await json<{ created: boolean }>(created)
   return Response.json(DeviceRegistration.parse({ registered: true, created: result.created }), { status: result.created ? 201 : 200 })
-}
-
-
-function verificationPage(url: URL, env: RegistrationEnv) {
-  const challenge = url.searchParams.get('challenge') ?? ''
-  if (!/^[a-f0-9]{64}$/.test(challenge) || !env.TURNSTILE_SITE_KEY) return errorResponse('unavailable', 'Verification is unavailable')
-  const nonce = crypto.randomUUID()
-  const siteKey = JSON.stringify(env.TURNSTILE_SITE_KEY).replaceAll('<', '\\u003c')
-  return new Response(
-    `<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><style nonce="${nonce}">body{margin:0;background:transparent;display:flex;justify-content:center}#verification{width:100%}</style><div id="verification"></div><script nonce="${nonce}">function ready(){const compact=innerWidth<300;parent.postMessage({type:'asius-verification-size',challenge:'${challenge}',height:compact?140:65},'*');turnstile.render('#verification',{sitekey:${siteKey},action:'register-device',cData:'${challenge}',size:compact?'compact':'flexible',theme:'auto',callback:token=>parent.postMessage({type:'asius-verification',challenge:'${challenge}',token},'*'),'expired-callback':()=>parent.postMessage({type:'asius-verification',challenge:'${challenge}',token:''},'*'),'error-callback':()=>parent.postMessage({type:'asius-verification',challenge:'${challenge}',token:'',error:true},'*')})}</script><script nonce="${nonce}" src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ready&render=explicit" defer></script></html>`,
-    {
-      headers: {
-        'content-type': 'text/html;charset=utf-8',
-        'cache-control': 'no-store',
-        'referrer-policy': 'no-referrer',
-        'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}' https://challenges.cloudflare.com; style-src 'nonce-${nonce}'; frame-src https://challenges.cloudflare.com; connect-src https://challenges.cloudflare.com`,
-      },
-    },
-  )
 }

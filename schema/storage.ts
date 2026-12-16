@@ -20,7 +20,7 @@ export const MAX_FILE_PATH_DEPTH = 4
 export const MAX_FILE_PATH_LENGTH = 200
 export const MAX_OBJECT_BYTES = MAX_FILE_BYTES + 16 * 1024 * 1024
 /** Readable request value and object metadata of files uploaded without client-side encryption. */
-export const NO_ENCRYPTION = 'none'
+export const NO_ENCRYPTION = 'none' as const
 export const Encryption = z.literal(NO_ENCRYPTION)
 
 const Base64UrlSha256 = z.string().regex(/^[A-Za-z0-9_-]{43}$/)

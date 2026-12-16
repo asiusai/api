@@ -59,7 +59,6 @@ The table uses systemd defaults. Direct Bun startup defaults to `.storage`.
 
 1. In the app, open device setup and choose custom servers. Keep the API URL `https://api.asius.ai`.
 2. Set the storage URL to your `STORAGE_PUBLIC_URL`. The app sends it to the device as `StorageHost`.
-3. Keep storage enabled in App settings. Private and public routes resolve the device's storage URL through the API.
 
 The device keeps using the Asius API for the relay, navigation and Live. It must still be registered with Asius services.
 Recordings stay encrypted unless you turn off encryption on the device.

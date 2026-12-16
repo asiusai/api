@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import worker from '../worker.ts'
 import { REGISTRATION_TERMS } from '../../../auth/registration.ts'
 import { signedRequest, testIdentity } from '../../../test/identity.ts'
-import { testEnv } from '../../test/env.ts'
+import { issueTestCertificate, testEnv } from '../../test/env.ts'
 
 afterEach(() => mock.restore())
 const API = 'https://api.asius.ai'
@@ -11,12 +11,11 @@ test('TURN credentials for a registered device; one use per signature', async ()
   const { env } = testEnv()
   const device = await testIdentity()
   let upstream: () => Response = () => Response.json({ iceServers: [{ urls: ['turn:turn.example:3478'], username: 'u', credential: 'c' }] })
-  spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL) =>
-    String(url).includes('turnstile') ? Response.json({ success: true, action: 'register-device', hostname: 'api.asius.ai' }) : upstream()) as unknown as typeof globalThis.fetch)
+  spyOn(globalThis, 'fetch').mockImplementation((async () => upstream()) as unknown as typeof globalThis.fetch)
   const signed = (method: 'POST' = 'POST', url = `${API}/v1/turn/credentials`, body?: unknown, headers: Record<string, string> = {}) =>
     signedRequest(device, url, method, body, { headers: { 'cf-connecting-ip': '192.0.2.1', ...headers } })
   expect((await worker.fetch(await signed(), env)).status).toBe(403)
-  await worker.fetch(await signed('POST', `${API}/v1/devices/${device.publicKey}/registration`, { terms: REGISTRATION_TERMS }, { 'asius-turnstile-token': 't' }), env)
+  await worker.fetch(await signed('POST', `${API}/v1/devices/${device.publicKey}/registration`, { terms: REGISTRATION_TERMS, factoryCertificate: issueTestCertificate(device.publicKey) }), env)
   const request = await signed()
   const response = await worker.fetch(request.clone(), env)
   expect(response.status).toBe(200)

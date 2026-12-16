@@ -3,7 +3,7 @@ import worker from '../worker.ts'
 import { mapResponse, providerRequest } from './navigation.ts'
 import { REGISTRATION_TERMS } from '../../../auth/registration.ts'
 import { signedRequest, testIdentity } from '../../../test/identity.ts'
-import { testEnv } from '../../test/env.ts'
+import { issueTestCertificate, testEnv } from '../../test/env.ts'
 
 afterEach(() => mock.restore())
 const API = 'https://api.asius.ai'
@@ -53,11 +53,8 @@ test('maps provider responses to the Asius shape only', () => {
 test('a registered device gets search results; the provider token never leaves the server', async () => {
   const { env } = testEnv()
   const device = await testIdentity()
-  const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL) => {
-    const href = String(url)
-    if (href.includes('turnstile')) return Response.json({ success: true, action: 'register-device', hostname: 'api.asius.ai' })
-    return Response.json({ suggestions: [{ mapbox_id: 'id1', name: 'Tartu', full_address: 'sk.test-token' }] })
-  }) as unknown as typeof globalThis.fetch)
+  const fetch = spyOn(globalThis, 'fetch').mockImplementation((async () =>
+    Response.json({ suggestions: [{ mapbox_id: 'id1', name: 'Tartu', full_address: 'sk.test-token' }] })) as unknown as typeof globalThis.fetch)
   const call = async (url: string, method: 'GET' | 'POST' = 'GET', body?: unknown, headers?: Record<string, string>) => {
     const request = await signedRequest(device, url, method, body, { headers })
     request.headers.set('cf-connecting-ip', '192.0.2.1')
@@ -66,7 +63,7 @@ test('a registered device gets search results; the provider token never leaves t
   const search = `${API}/v1/nav/search?q=Tartu&session=0123456789abcdef`
   const unregistered = await call(search)
   expect([unregistered.status, (await unregistered.json()).error.code]).toEqual([403, 'registration_required'])
-  expect((await call(`${API}/v1/devices/${device.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { 'asius-turnstile-token': 't' })).status).toBe(201)
+  expect((await call(`${API}/v1/devices/${device.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS, factoryCertificate: issueTestCertificate(device.publicKey) })).status).toBe(201)
   const response = await call(search)
   expect(response.status).toBe(200)
   expect(await response.json()).toEqual({ suggestions: [{ id: 'id1', name: 'Tartu', address: 'sk.test-token' }] })
@@ -79,10 +76,9 @@ test('tiles: absent coverage is empty, provider failures never pass through', as
   const { env } = testEnv()
   const device = await testIdentity()
   let tile: Response = new Response(null, { status: 404 })
-  spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL) =>
-    String(url).includes('turnstile') ? Response.json({ success: true, action: 'register-device', hostname: 'api.asius.ai' }) : tile) as unknown as typeof globalThis.fetch)
+  spyOn(globalThis, 'fetch').mockImplementation((async () => tile) as unknown as typeof globalThis.fetch)
   const call = async (url: string, method: 'GET' | 'POST' = 'GET', body?: unknown, headers?: Record<string, string>) => worker.fetch(await signedRequest(device, url, method, body, { headers: { 'cf-connecting-ip': '192.0.2.1', ...headers } }), env)
-  await call(`${API}/v1/devices/${device.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { 'asius-turnstile-token': 't' })
+  await call(`${API}/v1/devices/${device.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS, factoryCertificate: issueTestCertificate(device.publicKey) })
   expect((await call(`${API}/v1/nav/tiles/1/0/0.pbf`)).status).toBe(204)
   tile = new Response('secret upstream text', { status: 500 })
   const failed = await call(`${API}/v1/nav/tiles/1/0/0.pbf`)

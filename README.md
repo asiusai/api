@@ -25,7 +25,7 @@ flowchart LR
   The services authenticate signed requests. They have no accounts or passwords.
 - **Relay.** The API forwards messages between a device and its paired apps. Peers encrypt messages end to end.
   The API sees identities, timing, and message sizes, but not content.
-- **Registration.** A device registers once through a Turnstile challenge. Unregistered devices cannot use the relay or storage.
+- **Registration.** Each device receives a factory-signed ML-DSA-65 certificate during production and registers once with a device-signed request carrying that certificate. Unregistered devices cannot use the relay or storage.
 - **Recordings.** Devices encrypt recordings before upload by default. Storage holds ciphertext and enforces quotas, retention, sharing, and public links.
 - **Bring your own storage.** A device can upload to a server that you operate. The API tells route viewers where each device stores its routes.
 
@@ -38,30 +38,31 @@ flowchart LR
 | `GET /health` | Service status. |
 | `GET /v1/room/<room>/<identity>` | WebSocket relay room. The room is the device address. Peers sign a challenge to join. |
 | `GET /v1/handoff/<room>/<identity>` | Short-lived WebSocket room for pairing a new app. |
-| `GET /v1/registration/config` | Registration terms and Turnstile status. |
-| `GET /v1/registration/<address>` | Registration state of a device. |
-| `POST /v1/registration` | Register a device with a signed request and a Turnstile token. |
+| `GET /v1/registration/config` | Registration terms and configuration status. |
+| `GET /v1/devices/<address>/registration` | Registration state of a device. |
+| `POST /v1/devices/<address>/registration` | Register a device with a device-signed request and factory certificate. |
 | `GET`, `PUT /v1/devices/<address>/storage` | Read or set the storage server of a device. `PUT` needs a device signature. |
 | `POST /v1/turn/credentials` | Issue short-lived TURN credentials for live video. |
-| `GET /v1/gnss/orbits` | Current GPS orbits as u-blox messages, from public [BKG](https://igs.bkg.bund.de/) data. Needs no signature. |
-| `ANY /v1/nav/...` | Authenticated proxy for Mapbox directions, search, and map tiles. |
+| `GET /v1/gnss/ubx-mga-gps-eph` | Current GPS ephemerides as 76-byte UBX-MGA-GPS-EPH messages (`application/vnd.u-blox.ubx`), from public [BKG](https://igs.bkg.bund.de/) data. Needs no signature. |
+| `GET /v1/nav/locate` | Coarse network position (about 1 km). Needs no signature. |
+| `GET /v1/nav/search`, `/v1/nav/places/<id>`, `/v1/nav/directions`, `/v1/nav/tiles/<z>/<x>/<y>.pbf` | Authenticated Asius navigation search, routing, and street vector tiles. |
 
 ### Storage
 
-All `/v1/<owner>/...` requests need a signature from the device or an authorized app. `<owner>` is the device address.
+All `/v1/<owner>/...` requests need a single `Authorization: Asius ...` signature from the device or an authorized app. `<owner>` is the device address. Errors use `{error: {code, message}}` with `x-request-id`.
 
 | Path | Purpose |
 | --- | --- |
 | `GET /health`, `GET /v1/config` | Service status and public sharing keys. |
 | `GET`, `PUT /v1/<owner>/access` | Read or change which apps can read the recordings. |
-| `GET /v1/<owner>/storage` | Usage, quota, retention, and preserved routes. |
+| `GET /v1/<owner>/storage` | Usage, quota, retention, and preserved recordings. |
 | `POST /v1/<owner>/uploads`, `POST /v1/<owner>/uploads/complete` | Reserve space and get upload URLs, then confirm the upload. |
-| `POST /v1/<owner>/downloads`, `POST /v1/<owner>/downloads/batch` | Get signed download URLs. |
-| `GET /v1/<owner>/routes`, `GET /v1/<owner>/routes/<route>/files` | List routes and their files. |
-| `GET`, `PUT`, `DELETE /v1/<owner>/routes/<route>` | Read, write, or delete a route summary. Only the device writes it. Device owners can delete it. |
-| `PUT /v1/<owner>/routes/<route>/preservation` | Keep a route past the retention period. |
-| `GET`, `PUT /v1/<owner>/routes/<route>/public` | Read or change the public link of a route. |
-| `GET /v1/published/<owner>/<route>` | Read a public route. Needs no signature. |
+| `POST /v1/<owner>/downloads` | Get signed download URLs (one or many files). |
+| `GET /v1/<owner>/recordings`, `GET /v1/<owner>/recordings/<recording>/files` | List generic recordings and their files. |
+| `GET`, `PUT`, `DELETE /v1/<owner>/recordings/<recording>` | Read, write, or delete a recording summary. Only the device writes it. Device owners can delete it. |
+| `PUT /v1/<owner>/recordings/<recording>/preservation` | Keep a recording past the retention period. |
+| `GET`, `PUT /v1/<owner>/recordings/<recording>/public` | Read or change the public link of a recording. |
+| `GET /v1/published/<owner>/<recording>` | Read a public recording. Needs no signature. |
 
 An operator can block uploads from an owner or give it a custom quota. The policy is in `<owner>/usage.json`.
 A blocked owner gets HTTP 403 for every write that needs more space. Stored recordings, downloads, public links, and deletion keep working.
@@ -108,11 +109,9 @@ The [API Wrangler file](api/wrangler.jsonc) sets these values for production.
 | --- | --- | --- |
 | `CLOUDFLARE_TURN_KEY` | Secret | Signs TURN credential requests. |
 | `MAPBOX_API_TOKEN` | Secret | Authenticates navigation and map requests. |
-| `TURNSTILE_SECRET_KEY` | Secret | Verifies registration challenges. |
 | `CLOUDFLARE_TURN_KEY_ID` | Public | Identifies the TURN key. |
 | `TURN_CREDENTIAL_TTL_SECONDS` | Public | TURN credential lifetime in seconds. |
-| `TURNSTILE_SITE_KEY` | Public | Site key for the registration widget. |
-| `TURNSTILE_HOSTNAMES` | Public | Comma-separated hostnames accepted during verification. |
+| `FACTORY_PUBLIC_KEYS` | Public | Comma-separated base64 ML-DSA-65 public keys that verify factory device certificates. |
 
 Production reads secrets from Cloudflare Secrets Store. For local development, create each secret once. Wrangler prompts for the value.
 

@@ -6,6 +6,7 @@ import { DeviceRegistration, RegistrationConfig, RegistrationRequest, StorageHom
 import { errorResponse, fail } from '../../auth/errors.ts'
 import { type DeviceRecord, REGISTRATION_REQUIRED, REGISTRATION_TERMS, REGISTRATION_TERMS_URL, registryFetch, registryShard } from '../../auth/registration.ts'
 import { verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
+import { checkDeviceCertificate } from '../../auth/device-certificate.ts'
 import { readLimitedBody } from './body.ts'
 import type { RateLimiter } from './ip-limit.ts'
 
@@ -16,6 +17,7 @@ export type RegistrationEnv = {
   TURNSTILE_SITE_KEY?: string
   TURNSTILE_SECRET_KEY?: SecretsStoreSecret
   TURNSTILE_HOSTNAMES?: string
+  FACTORY_PUBLIC_KEYS?: string
 }
 export const DAY_MS = 86_400_000
 const LEGACY_OBJECT = 'devices'
@@ -60,8 +62,8 @@ export class DeviceRegistry {
     }
     if (kind === 'register') {
       if (saved) return Response.json({ created: false })
-      const { terms } = (await request.json()) as { terms: string }
-      await this.ctx.storage.put(key, { registeredAt: Date.now(), terms } satisfies RegisteredDevice)
+      const { terms, serial } = (await request.json()) as { terms: string; serial?: string }
+      await this.ctx.storage.put(key, { registeredAt: Date.now(), terms, ...(serial ? { serial } : {}) } satisfies RegisteredDevice)
       return Response.json({ created: true })
     }
     if (request.method === 'GET') {
@@ -206,6 +208,13 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   const registration = RegistrationRequest.safeParse(value)
   if (!registration.success) return errorResponse('bad_request', 'Invalid registration request')
   if (registration.data.terms !== REGISTRATION_TERMS) return errorResponse('bad_request', 'The Asius terms changed. Update the app and the device.')
+  // The factory certificate binds the device key to its hardware serial.
+  let serial: string | undefined
+  if (registration.data.factoryCertificate !== undefined) {
+    const certificate = checkDeviceCertificate(registration.data.factoryCertificate, device, env.FACTORY_PUBLIC_KEYS)
+    if (!certificate.ok) return errorResponse(certificate.code, certificate.message)
+    serial = certificate.serial
+  }
   const status = await shardFetch(env, 'device', device)
   if (!status.ok) return forward(status)
   if ((await json<{ registered: boolean }>(status)).registered) return Response.json(DeviceRegistration.parse({ registered: true, created: false }))
@@ -214,7 +223,7 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   if (!token || token.length > 2048) return errorResponse('forbidden', 'Verification required')
   const daily = (await env.REGISTRY.get(env.REGISTRY.idFromName(DAILY_OBJECT)).fetch('https://registry/daily', { method: 'POST', body: JSON.stringify({ ip, token }) })) as unknown as Response
   if (!daily.ok) return forward(daily)
-  const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms }) })
+  const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms, serial }) })
   if (!created.ok) return forward(created)
   const result = await json<{ created: boolean }>(created)
   return Response.json(DeviceRegistration.parse({ registered: true, created: result.created }), { status: result.created ? 201 : 200 })

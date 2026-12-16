@@ -125,3 +125,22 @@ test('the relay refuses unregistered devices with registration_required', async 
   const response = await s.call(new Request(`${API}/v1/room/${device.publicKey}/${device.publicKey}`, { headers: { upgrade: 'websocket' } }))
   expect([response.status, await code(response)]).toEqual([403, 'registration_required'])
 })
+
+test('a factory certificate stores the hardware serial; a certificate of another device is refused', async () => {
+  turnstile()
+  const { toBase64Url } = await import('../../auth/crypto.ts')
+  const { deviceCertificateMessage, factoryKeyId } = await import('../../auth/device-certificate.ts')
+  const { ml_dsa65 } = await import('../../auth/pqc.ts')
+  const factory = ml_dsa65.keygen(new Uint8Array(32).fill(7))
+  const issue = (device: string) => {
+    const segment = toBase64Url(JSON.stringify({ type: 'asius-device-certificate', v: 1, kid: factoryKeyId(factory.publicKey), device, serial: '3615161049', iat: 1_800_000_000 }))
+    return `${segment}.${toBase64Url(ml_dsa65.sign(deviceCertificateMessage(segment), factory.secretKey))}`
+  }
+  const s = setup()
+  s.env.FACTORY_PUBLIC_KEYS = btoa(String.fromCharCode(...factory.publicKey))
+  const [device, other] = [await testIdentity(), await testIdentity()]
+  expect(await code(await s.register(device, undefined, { terms: REGISTRATION_TERMS, factoryCertificate: issue(other.publicKey) }))).toBe('factory_certificate_mismatch')
+  expect(await code(await s.register(device, undefined, { terms: REGISTRATION_TERMS, factoryCertificate: 'x.y' }))).toBe('factory_certificate_invalid')
+  expect((await s.register(device, undefined, { terms: REGISTRATION_TERMS, factoryCertificate: issue(device.publicKey) })).status).toBe(201)
+  expect(await deviceRecord(s.env.REGISTRY, device.publicKey)).toMatchObject({ serial: '3615161049' })
+})

@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { z } from 'zod'
 import { fromBase64Url } from './crypto.ts'
-import { Address } from './helpers.ts'
+import { Address } from '../schema/address.ts'
 import { ml_dsa65 } from './pqc.ts'
 
 /**

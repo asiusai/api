@@ -105,6 +105,6 @@ test('removed and unknown routes answer not_found in the one error shape, CORS w
 test('the relay refuses unregistered devices with registration_required', async () => {
   const s = setup()
   const device = await testIdentity()
-  const response = await s.call(new Request(`${API}/v1/room/${device.publicKey}/${device.publicKey}`, { headers: { upgrade: 'websocket' } }))
+  const response = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${device.publicKey}`, { headers: { upgrade: 'websocket' } }))
   expect([response.status, await code(response)]).toEqual([403, 'registration_required'])
 })

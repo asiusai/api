@@ -357,7 +357,7 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     }
     if (route === '/uploads' && method === 'POST') return presignUpload(owner, auth, url, usage)
     if (route === '/uploads/complete' && method === 'POST') return completeUpload(owner, auth, usage)
-    if (route === '/downloads' && method === 'POST') {
+    if (route === '/downloads/presign' && method === 'POST') {
       await requireRead(storage, owner, auth)
       return downloads(owner, auth, url)
     }

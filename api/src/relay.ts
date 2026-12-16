@@ -34,12 +34,16 @@ type Session = {
 const MAX_MESSAGE = 256 * 1024
 const attachment = (ws: Socket) => ws.deserializeAttachment() as Session
 
-export const isRelayPath = (pathname: string) => pathname.startsWith('/v1/room/') || pathname.startsWith('/v1/handoff/')
+const DEVICE_RELAY_PATH = /^\/v1\/devices\/([^/]+)\/relay\/([^/]+)$/
+const PAIRING_PATH = /^\/v1\/pairing\/([^/]+)\/([^/]+)$/
+
+export const isRelayPath = (pathname: string) => DEVICE_RELAY_PATH.test(pathname) || PAIRING_PATH.test(pathname)
 
 export async function relayRequest(request: Request, env: RelayEnv) {
   const url = new URL(request.url)
-  const handoff = url.pathname.startsWith('/v1/handoff/')
-  const match = /^\/v1\/(?:room|handoff)\/([^/]+)\/([^/]+)$/.exec(url.pathname)
+  const pairingMatch = PAIRING_PATH.exec(url.pathname)
+  const handoff = Boolean(pairingMatch)
+  const match = pairingMatch ?? DEVICE_RELAY_PATH.exec(url.pathname)
   if (!match) return errorResponse('not_found', 'Not found')
   if (!isAddress(match[1]) || !isAddress(match[2])) return errorResponse('bad_request', 'Invalid identity')
   if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return errorResponse('upgrade_required', 'Expected WebSocket upgrade')

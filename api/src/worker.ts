@@ -49,8 +49,12 @@ export const API_OPENAPI_INFO = {
 }
 
 const AddressParam = z.object({ address: Address.describe('Device identity address') })
-const RelayParams = z.object({
-  room: Address.describe('Room address (the device identity for /v1/room, or pairing room for /v1/handoff)'),
+const DeviceRelayParams = z.object({
+  address: Address.describe('Device identity address'),
+  identity: Address.describe('Caller identity address'),
+})
+const PairingParams = z.object({
+  session: Address.describe('One-time pairing session address'),
   identity: Address.describe('Caller identity address'),
 })
 
@@ -236,11 +240,11 @@ const navTilesRoute = createRoute({
 
 const relayRoomRoute = createRoute({
   method: 'get',
-  path: '/v1/room/{room}/{identity}',
+  path: '/v1/devices/{address}/relay/{identity}',
   tags: ['Relay'],
-  summary: 'Join device relay room (WebSocket)',
-  description: 'Upgrades to a WebSocket relay room between a registered device (`room`) and an authorized app (`identity`). Peers authenticate a challenge and encrypt messages end to end.',
-  request: { params: RelayParams },
+  summary: 'Join device relay (WebSocket)',
+  description: 'Upgrades to a WebSocket relay between a registered device (`address`) and an authorized peer (`identity`). Peers authenticate a challenge and encrypt messages end to end.',
+  request: { params: DeviceRelayParams },
   responses: {
     101: { description: 'Switching Protocols (WebSocket established)' },
     ...errorResponses(400, 403, 426, 429, 503),
@@ -249,11 +253,11 @@ const relayRoomRoute = createRoute({
 
 const relayHandoffRoute = createRoute({
   method: 'get',
-  path: '/v1/handoff/{room}/{identity}',
+  path: '/v1/pairing/{session}/{identity}',
   tags: ['Relay'],
-  summary: 'Join pairing handoff room (WebSocket)',
-  description: 'Upgrades to a short-lived WebSocket room for pairing a new app with a device.',
-  request: { params: RelayParams },
+  summary: 'Join pairing session (WebSocket)',
+  description: 'Upgrades to a short-lived WebSocket room for QR pairing handoff between apps.',
+  request: { params: PairingParams },
   responses: {
     101: { description: 'Switching Protocols (WebSocket established)' },
     ...errorResponses(400, 426, 429, 503),
@@ -296,8 +300,8 @@ export function createApiApp() {
   app.all('/v1/nav/*', handleNav)
   app.all('/v1/turn/credentials', handleTurn)
   app.all(GNSS_EPHEMERIS_PATH, handleOrbits)
-  app.all('/v1/room/*', handleRelay)
-  app.all('/v1/handoff/*', handleRelay)
+  app.all('/v1/devices/:address/relay/*', handleRelay)
+  app.all('/v1/pairing/*', handleRelay)
 
   app.notFound(() => errorResponse('not_found', 'Not found'))
   app.onError((error) => toErrorResponse(error))

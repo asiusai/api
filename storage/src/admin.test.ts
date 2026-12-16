@@ -83,7 +83,7 @@ test('a block stops new uploads and summaries, and keeps reads and deletion', as
     expect((await s.claim(routeB)).status).toBe(403)
 
     // Stored recordings stay readable, and the owner can still delete.
-    expect((await s.call('POST', `${s.base}/downloads`, { paths: [`recordings/${routeA}/files/0/qlog.zst`] })).status).toBe(200)
+    expect((await s.call('POST', `${s.base}/downloads/presign`, { paths: [`recordings/${routeA}/files/0/qlog.zst`] })).status).toBe(200)
     const etag = (await (await s.call('GET', `${s.base}/recordings/${routeA}`)).json()).etag
     expect((await s.call('DELETE', `${s.base}/recordings/${routeA}`, { summary: testSummary(routeA, 'deleted'), etag })).status).toBe(200)
 
@@ -115,7 +115,7 @@ test('a custom limit replaces the default quota until it is reset', async () => 
     // Below the current usage: stored data stays, new growth fails.
     await s.operator('PUT', `/owners/${s.owner}/policy`, { blocked: false, limitBytes: 1_000 })
     expect((await s.upload(routeA, 2, 100)).status).toBe(507)
-    expect((await s.call('POST', `${s.base}/downloads`, { paths: [`recordings/${routeA}/files/1/qlog.zst`] })).status).toBe(200)
+    expect((await s.call('POST', `${s.base}/downloads/presign`, { paths: [`recordings/${routeA}/files/1/qlog.zst`] })).status).toBe(200)
 
     const reset = await (await s.operator('PUT', `/owners/${s.owner}/policy`, { blocked: false, limitBytes: null })).json()
     expect(reset).toMatchObject({ limitBytes: 10_000, customLimitBytes: null })

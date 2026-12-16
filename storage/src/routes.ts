@@ -35,9 +35,9 @@ export const STORAGE_OPENAPI_INFO = {
   servers: [{ url: 'https://storage.asius.ai', description: 'Production' }],
 }
 
-const OwnerParam = z.object({ owner: Address.describe('Device identity address that owns the recordings') })
+const AddressParam = z.object({ address: Address.describe('Device identity address that owns the recordings') })
 const RecordingParams = z.object({
-  owner: Address.describe('Device identity address that owns the recording'),
+  address: Address.describe('Device identity address that owns the recording'),
   recording: RecordingId.describe('Recording ID chosen by the program'),
 })
 const PageQuery = z.object({
@@ -66,7 +66,7 @@ export const storageRoutes = {
 
   getPublished: createRoute({
     method: 'get',
-    path: '/v1/published/{owner}/{recording}',
+    path: '/v1/published/{address}/{recording}',
     tags: ['Public sharing'],
     summary: 'Read a published recording',
     description: 'Returns the published snapshot, summary, file metadata, and per-file decryption keys (for encrypted recordings) of a publicly shared recording. No signature required.',
@@ -76,7 +76,7 @@ export const storageRoutes = {
 
   getPublishedFileUrl: createRoute({
     method: 'get',
-    path: '/v1/published/{owner}/{recording}/file-url',
+    path: '/v1/published/{address}/{recording}/file-url',
     tags: ['Public sharing'],
     summary: 'Get download URL for a published file',
     description: 'Issues a short-lived presigned GET URL for one file in a published recording. No signature required.',
@@ -89,24 +89,24 @@ export const storageRoutes = {
 
   getAccess: createRoute({
     method: 'get',
-    path: '/v1/{owner}/access',
+    path: '/v1/{address}/access',
     tags: ['Access'],
     summary: 'Read access document',
     description: 'Returns the signed access document listing authorized apps and wrapped recording keys.',
     security: ASIUS_SIGNATURE_SECURITY,
-    request: { params: OwnerParam },
+    request: { params: AddressParam },
     responses: { 200: jsonContent(AccessDocument, 'Signed access document'), ...errorResponses(400, 401, 403, 404, 429, 503) },
   }),
 
   putAccess: createRoute({
     method: 'put',
-    path: '/v1/{owner}/access',
+    path: '/v1/{address}/access',
     tags: ['Access'],
     summary: 'Update access document',
     description: 'Replaces the owner access document. Must be signed by the device, carry a strictly increasing `version`, and pass conditional write checks.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: {
-      params: OwnerParam,
+      params: AddressParam,
       body: { required: true, content: { 'application/json': { schema: AccessDocument } } },
     },
     responses: { 200: jsonContent(AccessDocument, 'Stored access document'), ...errorResponses(400, 401, 403, 409, 413, 429, 503) },
@@ -114,24 +114,24 @@ export const storageRoutes = {
 
   getStorageStatus: createRoute({
     method: 'get',
-    path: '/v1/{owner}/storage',
+    path: '/v1/{address}/storage',
     tags: ['Quota'],
     summary: 'Get storage usage and quota',
     description: 'Returns used bytes, reserved bytes, quota limit, retention days, preserved recording IDs, and management permission.',
     security: ASIUS_SIGNATURE_SECURITY,
-    request: { params: OwnerParam },
+    request: { params: AddressParam },
     responses: { 200: jsonContent(StorageStatus, 'Storage usage and policy'), ...errorResponses(400, 401, 403, 429, 503) },
   }),
 
   presignUpload: createRoute({
     method: 'post',
-    path: '/v1/{owner}/uploads',
+    path: '/v1/{address}/uploads',
     tags: ['Transfers'],
     summary: 'Request upload URL',
     description: 'Reserves quota and returns a presigned PUT URL for a recording file, or `{ uploaded: true }` when an identical checksum is already stored.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: {
-      params: OwnerParam,
+      params: AddressParam,
       body: { required: true, content: { 'application/json': { schema: PresignUploadRequest } } },
     },
     responses: {
@@ -142,13 +142,13 @@ export const storageRoutes = {
 
   completeUpload: createRoute({
     method: 'post',
-    path: '/v1/{owner}/uploads/complete',
+    path: '/v1/{address}/uploads/complete',
     tags: ['Transfers'],
     summary: 'Complete an upload',
     description: 'Verifies the uploaded object checksum and commits it into the recording file index.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: {
-      params: OwnerParam,
+      params: AddressParam,
       body: { required: true, content: { 'application/json': { schema: CompleteUploadRequest } } },
     },
     responses: { 200: jsonContent(UploadCompletion, 'Confirmed file path'), ...errorResponses(400, 401, 403, 404, 409, 410, 413, 429, 503) },
@@ -156,13 +156,13 @@ export const storageRoutes = {
 
   downloads: createRoute({
     method: 'post',
-    path: '/v1/{owner}/downloads',
+    path: '/v1/{address}/downloads/presign',
     tags: ['Transfers'],
     summary: 'Request download URLs',
     description: 'Issues short-lived presigned GET URLs for up to 100 stored recording files.',
     security: ASIUS_SIGNATURE_SECURITY,
     request: {
-      params: OwnerParam,
+      params: AddressParam,
       body: { required: true, content: { 'application/json': { schema: DownloadRequest } } },
     },
     responses: { 200: jsonContent(DownloadUrls, 'Presigned download URLs'), ...errorResponses(400, 401, 403, 404, 413, 429, 503) },
@@ -170,18 +170,18 @@ export const storageRoutes = {
 
   listRecordings: createRoute({
     method: 'get',
-    path: '/v1/{owner}/recordings',
+    path: '/v1/{address}/recordings',
     tags: ['Recordings'],
     summary: 'List recordings',
     description: 'Lists recordings for an owner, newest first by `createdAt`, with cursor pagination.',
     security: ASIUS_SIGNATURE_SECURITY,
-    request: { params: OwnerParam, query: PageQuery },
+    request: { params: AddressParam, query: PageQuery },
     responses: { 200: jsonContent(RecordingList, 'Page of recordings'), ...errorResponses(400, 401, 403, 429, 503) },
   }),
 
   getRecording: createRoute({
     method: 'get',
-    path: '/v1/{owner}/recordings/{recording}',
+    path: '/v1/{address}/recordings/{recording}',
     tags: ['Recordings'],
     summary: 'Get recording summary',
     description: 'Returns metadata and the stored summary (`encryptedSummary` or plain `summary`) for one recording.',
@@ -192,7 +192,7 @@ export const storageRoutes = {
 
   putRecording: createRoute({
     method: 'put',
-    path: '/v1/{owner}/recordings/{recording}',
+    path: '/v1/{address}/recordings/{recording}',
     tags: ['Recordings'],
     summary: 'Write recording summary',
     description: 'Creates or updates a recording summary (encrypted envelope or plain JSON). Device-only; supports optimistic concurrency via `etag`.',
@@ -206,7 +206,7 @@ export const storageRoutes = {
 
   deleteRecording: createRoute({
     method: 'delete',
-    path: '/v1/{owner}/recordings/{recording}',
+    path: '/v1/{address}/recordings/{recording}',
     tags: ['Recordings'],
     summary: 'Delete recording',
     description: 'Marks a recording as deleted (tombstone) and removes stored files.',
@@ -220,7 +220,7 @@ export const storageRoutes = {
 
   listRecordingFiles: createRoute({
     method: 'get',
-    path: '/v1/{owner}/recordings/{recording}/files',
+    path: '/v1/{address}/recordings/{recording}/files',
     tags: ['Recordings'],
     summary: 'List recording files',
     description: 'Lists uploaded files belonging to a recording with sizes, checksums, and encryption state.',
@@ -231,7 +231,7 @@ export const storageRoutes = {
 
   putPreservation: createRoute({
     method: 'put',
-    path: '/v1/{owner}/recordings/{recording}/preservation',
+    path: '/v1/{address}/recordings/{recording}/preservation',
     tags: ['Recordings'],
     summary: 'Toggle recording preservation',
     description: 'Marks or unmarks a recording as preserved so retention does not expire it.',
@@ -245,7 +245,7 @@ export const storageRoutes = {
 
   getPublication: createRoute({
     method: 'get',
-    path: '/v1/{owner}/recordings/{recording}/publication',
+    path: '/v1/{address}/recordings/{recording}/publication',
     tags: ['Public sharing'],
     summary: 'Get publication status',
     description: 'Returns whether a recording is publicly shared and how many files are published.',
@@ -256,7 +256,7 @@ export const storageRoutes = {
 
   putPublication: createRoute({
     method: 'put',
-    path: '/v1/{owner}/recordings/{recording}/publication',
+    path: '/v1/{address}/recordings/{recording}/publication',
     tags: ['Public sharing'],
     summary: 'Update public sharing',
     description: 'Enables or disables public sharing for a recording, storing the published file list and per-file keys when encrypted.',

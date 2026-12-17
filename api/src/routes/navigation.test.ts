@@ -34,6 +34,9 @@ test('maps Asius navigation paths to fixed provider requests', () => {
 
 test('maps provider responses to the Asius shape only', () => {
   expect(mapResponse('search', { suggestions: [{ mapbox_id: 'id1', name: 'Tartu', place_formatted: 'Estonia', extra: 'x' }] })).toEqual({ suggestions: [{ id: 'id1', name: 'Tartu', address: 'Estonia' }] })
+  // A provider item that does not fit (no ID, too long) is skipped; the other results remain.
+  const valid = { mapbox_id: 'id2', name: 'Turu 34', full_address: 'Turu 34, Tartu' }
+  expect(mapResponse('search', { suggestions: [{ name: 'Turu 34' }, { mapbox_id: 'x'.repeat(513), name: 'Turu' }, valid, null] })).toEqual({ suggestions: [{ id: 'id2', name: 'Turu 34', address: 'Turu 34, Tartu' }] })
   expect(mapResponse('place', { features: [{ geometry: { coordinates: [26.7, 58.4] }, properties: { mapbox_id: 'id1', name: 'Tartu', full_address: 'Tartu, Estonia' } }] })).toEqual({ id: 'id1', name: 'Tartu', address: 'Tartu, Estonia', latitude: 58.4, longitude: 26.7 })
   const step = { distance: 10, duration: 2, name: 'Main', geometry: { coordinates: [[1, 2], [1, 3]] }, maneuver: { type: 'turn', modifier: 'left', instruction: 'Turn left', location: [1, 2], bearing_after: 4 }, bannerInstructions: [{ distanceAlongGeometry: 10, primary: { text: 'Main', type: 'turn', modifier: 'left', components: [] } }], intersections: [] }
   const directions = mapResponse('directions', { routes: [{ distance: 10, duration: 2, weight: 3, geometry: { coordinates: [[1, 2], [1, 3]] }, legs: [{ steps: [step], annotation: { maxspeed: [{ speed: 50, unit: 'km/h' }, { speed: 30, unit: 'mph' }, { unknown: true }] } }] }] })

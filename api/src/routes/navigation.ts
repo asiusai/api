@@ -1,7 +1,7 @@
 import { errorResponse } from '../../../auth/errors.ts'
 import { requireRegistered } from '../../../auth/registration.ts'
 import { verifyRequest, type ReplayGuard } from '../../../auth/request-auth.ts'
-import { NAV_TILE_MAX_ZOOM, NavDirections, NavLocation, NavPlace, NavSearchResult, type NavRoute } from '../../../schema/api.ts'
+import { NAV_TILE_MAX_ZOOM, NavDirections, NavLocation, NavPlace, NavSearchResult, NavSuggestion, type NavRoute } from '../../../schema/api.ts'
 import type { Env } from '../env.ts'
 import { checkIpLimit, checkLimit, type RateLimiter } from '../ip-limit.ts'
 import { checkDailyQuota } from '../quota.ts'
@@ -88,9 +88,14 @@ const bannerText = (value: MapboxText | null | undefined) => (value ? { text: te
 /** The Asius response shape. Only these fields reach clients; a provider change maps here. */
 export function mapResponse(kind: Target['kind'], body: any): unknown {
   if (kind === 'search') {
-    return NavSearchResult.parse({
-      suggestions: (Array.isArray(body?.suggestions) ? body.suggestions : []).slice(0, 10).map((item: any) => ({ id: text(item.mapbox_id), name: text(item.name), address: text(item.full_address) || text(item.place_formatted) })),
+    // One provider item that does not fit the schema must not fail the whole search: skip it and log why.
+    const suggestions = (Array.isArray(body?.suggestions) ? body.suggestions : []).slice(0, 10).flatMap((item: any) => {
+      const parsed = NavSuggestion.safeParse({ id: text(item?.mapbox_id), name: text(item?.name), address: text(item?.full_address) || text(item?.place_formatted) })
+      if (parsed.success) return [parsed.data]
+      console.warn('navigation.suggestion_skipped', JSON.stringify({ type: text(item?.feature_type), issues: parsed.error.issues.map((issue) => `${issue.path.join('.')}:${issue.code}`) }))
+      return []
     })
+    return NavSearchResult.parse({ suggestions })
   }
   if (kind === 'place') {
     const feature = body?.features?.[0]

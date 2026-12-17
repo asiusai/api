@@ -349,23 +349,15 @@ test('owner reconnection through Peer.fetch replaces old owner without closing i
   }
 })
 
-test('unadmitted guest cap is per IP, owner slot stays reserved, and handoff alarm pulls forward', async () => {
+test('allowlisted guests open parallel sessions, owner slot stays reserved, and handoff alarm pulls forward', async () => {
   const restore = mockWebSocketPair()
   try {
     const h = await harness()
     const connect = (id: string, ip: string) =>
       h.peer.fetch(new Request('https://room/connect', { headers: { Upgrade: 'websocket', 'X-Room': h.owner.publicKey, 'X-Identity': id, 'X-Client-Ip': ip } }))
-    // One IP can only hold 2 unadmitted guest sockets.
-    expect((await connect(h.app.publicKey, '192.0.2.10')).status).toBe(101)
-    expect((await connect(h.app.publicKey, '192.0.2.10')).status).toBe(101)
-    expect((await connect(h.app.publicKey, '192.0.2.10')).status).toBe(429)
-    // Different IPs can fill the remaining guest slots up to 8.
-    for (let i = 1; i <= 3; i++) {
-      expect((await connect(h.app.publicKey, `192.0.2.${20 + i}`)).status).toBe(101)
-      expect((await connect(h.app.publicKey, `192.0.2.${20 + i}`)).status).toBe(101)
-    }
-    expect((await connect(h.app.publicKey, '192.0.2.99')).status).toBe(429)
-    // Owner still gets its reserved reconnect slot even when all 8 guest slots are full.
+    // One IP can open many unadmitted guest sessions at once (parallel scp), up to the room cap.
+    for (let i = 0; i < 12; i++) expect((await connect(h.app.publicKey, '192.0.2.10')).status).toBe(101)
+    // Owner still gets its reserved reconnect slot.
     expect((await connect(h.owner.publicKey, '192.0.2.99')).status).toBe(101)
 
     // Handoff alarm must pull forward from handoffUntil (+300s) to the new guest's 5s auth deadline.

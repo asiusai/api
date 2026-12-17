@@ -36,7 +36,6 @@ type Session = {
 const MAX_MESSAGE = 256 * 1024
 const AUTH_TIMEOUT_MS = 5_000
 const ADMIT_TIMEOUT_MS = 15_000
-const MAX_UNADMITTED_PER_IP = 2
 const MAX_ALLOWLIST = 64
 const ADMISSION_HEX = /^[a-f0-9]{64}$/
 const attachment = (ws: Socket) => ws.deserializeAttachment() as Session
@@ -166,8 +165,10 @@ export class Peer {
     if (isOwner) {
       if (unadmittedOwners.length >= (handoff ? 1 : 2)) return errorResponse('rate_limited', 'Room is busy', { retryAfter: 5 })
     } else {
+      // Only a pairing handoff limits unadmitted guests (one at a time). Allowlisted guests (app, SSH) may open
+      // many sessions at once, for example parallel scp; the room cap and the per-IP connection limiter still apply.
       const sameIp = ipHash ? unadmittedGuests.filter((ws) => attachment(ws).ipHash === ipHash).length : 0
-      if (sockets.length >= (handoff ? 2 : 64) || unadmittedGuests.length >= (handoff ? 1 : 8) || sameIp >= (handoff ? 1 : MAX_UNADMITTED_PER_IP)) {
+      if (sockets.length >= (handoff ? 2 : 64) || (handoff && (unadmittedGuests.length >= 1 || sameIp >= 1))) {
         return errorResponse('rate_limited', 'Room is busy', { retryAfter: 5 })
       }
     }

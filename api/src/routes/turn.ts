@@ -2,8 +2,10 @@ import { errorResponse } from '../../../auth/errors.ts'
 import { requireRegistered } from '../../../auth/registration.ts'
 import { verifyRequest, type ReplayGuard } from '../../../auth/request-auth.ts'
 import { IceServer, TurnCredentials } from '../../../schema/api.ts'
+import { readLimitedBody } from '../body.ts'
 import type { Env } from '../env.ts'
 import { checkIpLimit, checkLimit } from '../ip-limit.ts'
+import { checkDailyQuota } from '../quota.ts'
 
 const CLOUDFLARE_TURN_ORIGIN = 'https://rtc.live.cloudflare.com'
 
@@ -16,15 +18,21 @@ export type TurnDependencies = Pick<Env, 'REGISTRY' | 'TURN_RATE_LIMITER' | 'DEV
 /** `POST /v1/turn/credentials`, signed by a registered device. Empty body. */
 export async function turnRequest(request: Request, dependencies: TurnDependencies) {
   if (request.method !== 'POST') return errorResponse('method_not_allowed', 'Method not allowed')
-  const body = new Uint8Array(await request.arrayBuffer())
-  if (body.length) return errorResponse('bad_request', 'The request body must be empty')
   const limited = await checkIpLimit(request, dependencies.TURN_RATE_LIMITER, 'turn')
   if (limited) return limited
+  const body = await readLimitedBody(request, 0)
+  if (!body) return errorResponse('bad_request', 'The request body must be empty')
   const now = dependencies.now ?? (() => Date.now())
-  const claims = await verifyRequest(request, body, { audience: new URL(request.url).origin, replay: dependencies.replay, now: now() })
-  await requireRegistered(dependencies.REGISTRY, claims.identity)
+  const claims = await verifyRequest(request, body, {
+    audience: new URL(request.url).origin,
+    replay: dependencies.replay,
+    now: now(),
+    authorize: (verified) => requireRegistered(dependencies.REGISTRY, verified.identity),
+  })
   const deviceLimited = await checkLimit(dependencies.DEVICE_TURN_LIMITER, claims.identity)
   if (deviceLimited) return deviceLimited
+  const dailyLimited = await checkDailyQuota(dependencies.REGISTRY, 'turn', now())
+  if (dailyLimited) return dailyLimited
   const ttl = Number(dependencies.TURN_CREDENTIAL_TTL_SECONDS)
   if (!Number.isInteger(ttl) || ttl <= 0) return errorResponse('unavailable', 'TURN is not configured')
   try {

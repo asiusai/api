@@ -12,7 +12,8 @@ export class RequestNonces {
     const key = `n:${nonce}`
     // No other await between get and put: the input gate keeps the check and the write atomic.
     if ((await this.ctx.storage.get(key)) !== undefined) return Response.json({ fresh: false })
-    await this.ctx.storage.put(key, (exp + CLOCK_SKEW_SECONDS) * 1000)
+    // Keep nonces past the floored-second clock-skew boundary so no replay window exists at exp + CLOCK_SKEW_SECONDS.
+    await this.ctx.storage.put(key, (exp + CLOCK_SKEW_SECONDS + 2) * 1000)
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + 5 * 60_000)
     return Response.json({ fresh: true })
   }

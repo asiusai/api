@@ -2,7 +2,7 @@ import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 import { generateKeypair } from '../auth/crypto.ts'
 import { ErrorBody, GNSS_EPHEMERIS_PATH, Health, RegistrationConfig, RegistrationStatus, StorageConfig, UBX_MGA_GPS_EPH_BYTES } from '../schema/index.ts'
 
-// Production smoke checks. They never enroll keys, bypass Turnstile, or write data.
+// Production smoke checks. They never enroll keys or write data.
 // Usage: bun scripts/smoke.ts [api origin] [storage origin] [dist origin]
 const api = (process.argv[2] ?? 'https://api.asius.ai').replace(/^ws/, 'http')
 const storage = process.argv[3] ?? 'https://storage.asius.ai'
@@ -22,10 +22,11 @@ async function check() {
   Health.parse(await (await ok(`${api}/health`)).json())
   if (!RegistrationConfig.parse(await (await ok(`${api}/v1/registration/config`)).json()).configured) throw new Error('Registration is not configured')
   if (RegistrationStatus.parse(await (await ok(`${api}/v1/devices/${publicKey}/registration`)).json()).registered) throw new Error('Unexpected registration state')
-  const room = await fetch(`${api}/v1/room/${publicKey}/${publicKey}`, {
+  const { publicKey: guestKey } = await generateKeypair()
+  const room = await fetch(`${api}/v1/devices/${publicKey}/relay/${guestKey}`, {
     headers: { Upgrade: 'websocket', Connection: 'Upgrade', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': btoa(crypto.randomUUID().slice(0, 16)) },
   })
-  if (room.status !== 403 || ErrorBody.parse(await room.json()).error.code !== 'registration_required') throw new Error(`Unknown device was not rejected: ${room.status}`)
+  if (room.status !== 503 || ErrorBody.parse(await room.json()).error.code !== 'device_offline') throw new Error(`Offline device relay did not return 503: ${room.status}`)
   const gnss = await ok(`${api}${GNSS_EPHEMERIS_PATH}`)
   const ephemeris = new Uint8Array(await gnss.arrayBuffer())
   if (ephemeris.length % UBX_MGA_GPS_EPH_BYTES || ephemeris.length < 8 * UBX_MGA_GPS_EPH_BYTES) throw new Error(`GNSS data has ${ephemeris.length} bytes`)

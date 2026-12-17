@@ -9,7 +9,7 @@ async function harness(handoffUntil?: number) {
   const owner = await generateKeypair(),
     app = await generateKeypair()
   const sockets: { ws: Socket }[] = []
-  const socket = (id: string, admitted = true, ownerSession?: string) => {
+  const socket = (id: string, admitted = true, ownerSession?: string, allowlist?: { peers: string[]; admissions: string[] }) => {
     let state = {
       id,
       room: owner.publicKey,
@@ -25,6 +25,7 @@ async function harness(handoffUntil?: number) {
       messages: 0,
       bytes: 0,
       handoffUntil,
+      ...(allowlist ? { allowlist } : {}),
     }
     const messages: any[] = [],
       reasons: string[] = []
@@ -46,9 +47,22 @@ async function harness(handoffUntil?: number) {
     sockets.push(item)
     return item
   }
-  const ctx = { getWebSockets: () => sockets.map((s) => s.ws), storage: { setAlarm: async () => {} } } as unknown as DurableObjectState
+  let alarm: number | null = null
+  const accepted: { ws: Socket; messages: any[]; reasons: string[]; state: () => any }[] = []
+  const ctx = {
+    getWebSockets: () => [...sockets.map((s) => s.ws), ...accepted.map((s) => s.ws)],
+    acceptWebSocket: (ws: Socket) => {
+      accepted.push((ws as any).__item)
+    },
+    storage: {
+      getAlarm: async () => alarm,
+      setAlarm: async (time: number) => {
+        alarm = time
+      },
+    },
+  } as unknown as DurableObjectState
   let peer = new Peer(ctx)
-  const host = socket(owner.publicKey)
+  const host = socket(owner.publicKey, true, undefined, handoffUntil ? undefined : { peers: [app.publicKey], admissions: [] })
   const member = () => socket(app.publicKey, true, host.state().challenge)
   const send = (s: ReturnType<typeof socket>, body: object) => peer.webSocketMessage(s.ws, JSON.stringify({ sequence: s.state().sequence + 1, ...body }))
   const broadcast = () => send(host, { type: 'broadcast', from: owner.publicKey, payload: 'same ciphertext' })
@@ -56,6 +70,13 @@ async function harness(handoffUntil?: number) {
     owner,
     app,
     socket,
+    accepted,
+    get alarm() {
+      return alarm
+    },
+    set alarm(value: number | null) {
+      alarm = value
+    },
     host,
     member,
     send,
@@ -162,6 +183,7 @@ test('authentication binds the room, identity, challenge, and admission capabili
   const h = await harness(),
     app = h.socket(h.app.publicKey, false, h.host.state().challenge)
   const admission = 'ab'.repeat(32)
+  await h.send(h.host, { type: 'allowlist', peers: [h.app.publicKey], admissions: [admission] })
   const signature = await signRelayChallenge(h.owner.publicKey, h.app.publicKey, app.state().challenge, admission, h.app.privateKey)
   await h.send(app, { type: 'authenticate', key: signingPublicKeyFromPrivateKey(h.app.privateKey), signature, admission })
   expect(app.state().admitted).toBe(false)
@@ -171,6 +193,47 @@ test('authentication binds the room, identity, challenge, and admission capabili
   const wrong = h.socket(h.app.publicKey, false, h.host.state().challenge)
   await h.send(wrong, { type: 'authenticate', key: signingPublicKeyFromPrivateKey(h.app.privateKey), signature, admission })
   expect(wrong.ws.readyState).toBe(3)
+})
+
+test('volatile allowlist blocks strangers before upgrade and before waking the device', async () => {
+  const restore = mockWebSocketPair()
+  try {
+    const h = await harness()
+    const stranger = await generateKeypair()
+    const connect = (id: string, ip = '192.0.2.7') =>
+      h.peer.fetch(new Request('https://room/connect', { headers: { Upgrade: 'websocket', 'X-Room': h.owner.publicKey, 'X-Identity': id, 'X-Client-Ip': ip } }))
+    // With empty admissions, unknown peer is rejected at HTTP upgrade (403) without creating a socket.
+    expect((await connect(stranger.publicKey)).status).toBe(403)
+    // Authorized peer is allowed to upgrade.
+    expect((await connect(h.app.publicKey)).status).toBe(101)
+    // When an admission hash is published, stranger can upgrade, but wrong admission is dropped at edge without sending join.
+    const validAdmission = 'cd'.repeat(32)
+    await h.send(h.host, { type: 'allowlist', peers: [h.app.publicKey], admissions: [validAdmission] })
+    expect((await connect(stranger.publicKey, '192.0.2.8')).status).toBe(101)
+    const sock = h.accepted.at(-1)!
+    const badAdmission = 'ef'.repeat(32)
+    await h.send(sock, {
+      type: 'authenticate',
+      key: signingPublicKeyFromPrivateKey(stranger.privateKey),
+      signature: await signRelayChallenge(h.owner.publicKey, stranger.publicKey, sock.state().challenge, badAdmission, stranger.privateKey),
+      admission: badAdmission,
+    })
+    expect(sock.ws.readyState).toBe(3)
+    expect(h.host.messages).toHaveLength(0)
+    // Matching admission forwards join to the device.
+    expect((await connect(stranger.publicKey, '192.0.2.9')).status).toBe(101)
+    const invited = h.accepted.at(-1)!
+    await h.send(invited, {
+      type: 'authenticate',
+      key: signingPublicKeyFromPrivateKey(stranger.privateKey),
+      signature: await signRelayChallenge(h.owner.publicKey, stranger.publicKey, invited.state().challenge, validAdmission, stranger.privateKey),
+      admission: validAdmission,
+    })
+    expect(invited.ws.readyState).toBe(1)
+    expect(h.host.messages.at(-1)).toMatchObject({ type: 'join', from: stranger.publicKey, admission: validAdmission })
+  } finally {
+    restore()
+  }
 })
 
 test('replayed app traffic and traffic before admission are rejected', async () => {
@@ -228,4 +291,93 @@ test('an app flooding the owner receive queue cannot disconnect the device', asy
   await h.send(h.host, { type: 'ack', delivery: 32 })
   await h.send(healthy, { type: 'peer', from: h.app.publicKey, to: h.owner.publicKey, payload: 'healthy request' })
   expect(h.host.messages.at(-1).payload).toBe('healthy request')
+})
+
+function mockWebSocketPair() {
+  const original = (globalThis as any).WebSocketPair
+  ;(globalThis as any).WebSocketPair = class {
+    0: any
+    1: any
+    constructor() {
+      let state: any = null
+      const messages: any[] = [],
+        reasons: string[] = []
+      const server: any = {
+        readyState: 1,
+        deserializeAttachment: () => structuredClone(state),
+        serializeAttachment: (s: any) => {
+          state = structuredClone(s)
+        },
+        send: (text: string) => {
+          messages.push(JSON.parse(text))
+        },
+        close: (_code: number, reason: string) => {
+          server.readyState = 3
+          reasons.push(reason)
+        },
+      }
+      server.__item = { ws: server as Socket, messages, reasons, state: () => state }
+      this[0] = {}
+      this[1] = server
+    }
+  }
+  return () => {
+    ;(globalThis as any).WebSocketPair = original
+  }
+}
+
+test('owner reconnection through Peer.fetch replaces old owner without closing itself', async () => {
+  const restore = mockWebSocketPair()
+  try {
+    const h = await harness(),
+      app = h.member()
+    const response = await h.peer.fetch(new Request('https://room/connect', { headers: { Upgrade: 'websocket', 'X-Room': h.owner.publicKey, 'X-Identity': h.owner.publicKey, 'X-Client-Ip': '192.0.2.1' } }))
+    expect(response.status).toBe(101)
+    const replacement = h.accepted.at(-1)!
+    expect(replacement.state().owner).toBeUndefined()
+    await h.send(replacement, {
+      type: 'authenticate',
+      key: signingPublicKeyFromPrivateKey(h.owner.privateKey),
+      signature: await signRelayChallenge(h.owner.publicKey, h.owner.publicKey, replacement.state().challenge, '', h.owner.privateKey),
+    })
+    expect(h.host.ws.readyState).toBe(3)
+    expect(app.ws.readyState).toBe(3)
+    expect(replacement.ws.readyState).toBe(1)
+    expect(replacement.messages.at(-1).type).toBe('ready')
+  } finally {
+    restore()
+  }
+})
+
+test('unadmitted guest cap is per IP, owner slot stays reserved, and handoff alarm pulls forward', async () => {
+  const restore = mockWebSocketPair()
+  try {
+    const h = await harness()
+    const connect = (id: string, ip: string) =>
+      h.peer.fetch(new Request('https://room/connect', { headers: { Upgrade: 'websocket', 'X-Room': h.owner.publicKey, 'X-Identity': id, 'X-Client-Ip': ip } }))
+    // One IP can only hold 2 unadmitted guest sockets.
+    expect((await connect(h.app.publicKey, '192.0.2.10')).status).toBe(101)
+    expect((await connect(h.app.publicKey, '192.0.2.10')).status).toBe(101)
+    expect((await connect(h.app.publicKey, '192.0.2.10')).status).toBe(429)
+    // Different IPs can fill the remaining guest slots up to 8.
+    for (let i = 1; i <= 3; i++) {
+      expect((await connect(h.app.publicKey, `192.0.2.${20 + i}`)).status).toBe(101)
+      expect((await connect(h.app.publicKey, `192.0.2.${20 + i}`)).status).toBe(101)
+    }
+    expect((await connect(h.app.publicKey, '192.0.2.99')).status).toBe(429)
+    // Owner still gets its reserved reconnect slot even when all 8 guest slots are full.
+    expect((await connect(h.owner.publicKey, '192.0.2.99')).status).toBe(101)
+
+    // Handoff alarm must pull forward from handoffUntil (+300s) to the new guest's 5s auth deadline.
+    const future = Date.now() + 300_000
+    const handoff = await harness(future)
+    handoff.alarm = future
+    const guestRes = await handoff.peer.fetch(
+      new Request('https://room/connect', { headers: { Upgrade: 'websocket', 'X-Room': handoff.owner.publicKey, 'X-Identity': handoff.app.publicKey, 'X-Handoff': '1', 'X-Client-Ip': '192.0.2.5' } }),
+    )
+    expect(guestRes.status).toBe(101)
+    expect(handoff.alarm!).toBeLessThan(Date.now() + 10_000)
+  } finally {
+    restore()
+  }
 })

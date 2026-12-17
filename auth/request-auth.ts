@@ -15,12 +15,19 @@ export function memoryReplayGuard(now = () => Date.now()): ReplayGuard {
     if (seen.size > 100_000) for (const [key, until] of seen) if (until < time) seen.delete(key)
     const key = `${identity}:${nonce}`
     if ((seen.get(key) ?? 0) >= time) return false
-    seen.set(key, (exp + CLOCK_SKEW_SECONDS) * 1000)
+    // Keep nonces past the floored-second clock-skew boundary so no replay window exists at exp + CLOCK_SKEW_SECONDS.
+    seen.set(key, (exp + CLOCK_SKEW_SECONDS + 2) * 1000)
     return true
   }
 }
 
-export type VerifyOptions = { audience: string; replay: ReplayGuard; now?: number }
+export type VerifyOptions = {
+  audience: string
+  replay: ReplayGuard
+  now?: number
+  /** Optional authorization gate run after signature verification and before persisting the replay nonce. */
+  authorize?: (claims: RequestClaims) => Promise<void> | void
+}
 
 /** Verifies `Authorization: Asius …` for this exact request and body. Throws a ServiceError. */
 export async function verifyRequest(request: Request, body: Uint8Array, options: VerifyOptions): Promise<RequestClaims> {
@@ -34,13 +41,14 @@ export async function verifyRequest(request: Request, body: Uint8Array, options:
     return fail('unauthorized', 'Invalid authorization')
   }
   const { signature, ...claims } = signed
-  if (!verifyPqSignature(claims.identity, fromBase64Url(claims.signingKey), fromBase64Url(signature), new TextEncoder().encode(canonicalJSON(claims)))) return fail('unauthorized', 'Invalid signature')
   const url = new URL(request.url)
   if (claims.aud !== options.audience || claims.method !== request.method || claims.path !== url.pathname + url.search) return fail('unauthorized', 'The signature is for another request')
-  if (claims.bodyHash !== (await bodyHash(body))) return fail('unauthorized', 'The signature is for another body')
   const now = Math.floor((options.now ?? Date.now()) / 1000)
   if (claims.exp <= claims.iat || claims.exp - claims.iat > MAX_REQUEST_LIFETIME_SECONDS) return fail('unauthorized', 'Invalid signature lifetime')
-  if (claims.iat > now + CLOCK_SKEW_SECONDS || claims.exp < now - CLOCK_SKEW_SECONDS) return fail('clock_skew', 'The signature time is outside the allowed window', { serverTime: now })
+  if (claims.iat > now + CLOCK_SKEW_SECONDS || claims.exp <= now - CLOCK_SKEW_SECONDS) return fail('clock_skew', 'The signature time is outside the allowed window', { serverTime: now })
+  if (claims.bodyHash !== (await bodyHash(body))) return fail('unauthorized', 'The signature is for another body')
+  if (!verifyPqSignature(claims.identity, fromBase64Url(claims.signingKey), fromBase64Url(signature), new TextEncoder().encode(canonicalJSON(claims)))) return fail('unauthorized', 'Invalid signature')
+  if (options.authorize) await options.authorize(claims)
   if (!(await options.replay(claims.identity, claims.nonce, claims.exp))) return fail('replayed_request', 'This request was already used')
   return claims
 }

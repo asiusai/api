@@ -4,7 +4,9 @@ export type RateLimiter = { limit(options: { key: string }): Promise<{ success: 
 
 /** CF-Connecting-IP is supplied by the Worker edge. Never use client-supplied X-Forwarded-For. Returns an error response or undefined. */
 export async function checkIpLimit(request: Request, limiter: RateLimiter | undefined, category: string): Promise<Response | undefined> {
-  return checkLimit(limiter, `${category}:ip:${request.headers.get('cf-connecting-ip') ?? 'unknown'}`)
+  const ip = request.headers.get('cf-connecting-ip')
+  if (!ip) return errorResponse('unavailable', 'Client address unavailable')
+  return checkLimit(limiter, `${category}:ip:${ip}`)
 }
 
 export async function checkLimit(limiter: RateLimiter | undefined, key: string): Promise<Response | undefined> {

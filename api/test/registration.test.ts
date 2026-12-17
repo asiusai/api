@@ -99,4 +99,24 @@ test('the relay allows unregistered devices (rate-limited and key-authenticated 
   const device = await testIdentity()
   const response = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${device.publicKey}`, { headers: { upgrade: 'websocket' } }))
   expect(response.status).not.toBe(403)
+  // Non-GET relay request hits relay fallback (426 upgrade_required), not device handler (404).
+  const badMethod = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${device.publicKey}`, { method: 'POST' }))
+  expect([badMethod.status, await code(badMethod)]).toEqual([426, 'upgrade_required'])
+})
+
+test('registration enforces 5/hour per IP without creating nonce objects for forbidden signers', async () => {
+  const { env, nonces } = testEnv()
+  const target = await testIdentity()
+  const other = await testIdentity()
+  const forbidden = await worker.fetch(await signedRequest(other, `${API}/v1/devices/${target.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: { 'cf-connecting-ip': '192.0.2.50' } }), env)
+  expect(forbidden.status).toBe(403)
+  expect(nonces.objects.has(other.publicKey)).toBe(false)
+  for (let i = 0; i < 5; i++) {
+    const dev = await testIdentity()
+    const res = await worker.fetch(await signedRequest(dev, `${API}/v1/devices/${dev.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: { 'cf-connecting-ip': '192.0.2.50' } }), env)
+    expect(res.status).toBe(201)
+  }
+  const sixth = await testIdentity()
+  const limited = await worker.fetch(await signedRequest(sixth, `${API}/v1/devices/${sixth.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: { 'cf-connecting-ip': '192.0.2.50' } }), env)
+  expect([limited.status, await code(limited)]).toEqual([429, 'rate_limited'])
 })

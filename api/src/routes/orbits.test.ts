@@ -59,7 +59,7 @@ test('fails when the source is down, damaged, or old', async () => {
 })
 
 test('serves cacheable public data and a short-lived failure', async () => {
-  const request = new Request('https://api.asius.ai/v1/gnss/ubx-mga-gps-eph')
+  const request = new Request('https://api.asius.ai/v1/gnss/ubx-mga-gps-eph', { headers: { 'cf-connecting-ip': '192.0.2.1' } })
   const good = await orbitsRequest(request, env, async () => new Uint8Array(76))
   expect([good.status, good.headers.get('cache-control'), good.headers.get('content-type')]).toEqual([200, 'public, max-age=1800', 'application/vnd.u-blox.ubx'])
   const error = spyOn(console, 'error').mockImplementation(() => {})

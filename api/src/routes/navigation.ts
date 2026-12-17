@@ -4,6 +4,7 @@ import { verifyRequest, type ReplayGuard } from '../../../auth/request-auth.ts'
 import { NAV_TILE_MAX_ZOOM, NavDirections, NavLocation, NavPlace, NavSearchResult, type NavRoute } from '../../../schema/api.ts'
 import type { Env } from '../env.ts'
 import { checkIpLimit, checkLimit, type RateLimiter } from '../ip-limit.ts'
+import { checkDailyQuota } from '../quota.ts'
 
 type Dependencies = Pick<Env, 'MAPBOX_API_TOKEN' | 'REGISTRY' | 'NAV_RATE_LIMITER' | 'MAP_RATE_LIMITER' | 'LOCATE_RATE_LIMITER' | 'DEVICE_SEARCH_LIMITER' | 'DEVICE_DIRECTIONS_LIMITER' | 'DEVICE_MAP_LIMITER'> & {
   replay: ReplayGuard
@@ -43,7 +44,7 @@ export function providerRequest(url: URL): Target | undefined {
     target.search = new URLSearchParams({ q, session_token: query.get('session')!, limit, ...(language ? { language } : {}), ...(near ? { proximity: point(near)! } : {}) }).toString()
     return { url: target, kind: 'search' }
   }
-  const place = /^\/v1\/nav\/places\/([A-Za-z0-9._%=-]{1,512})$/.exec(path)
+  const place = /^\/v1\/nav\/places\/([A-Za-z0-9._=-]{1,512})$/.exec(path)
   if (place) {
     if (!allowed(['session']) || !SESSION.test(query.get('session') ?? '')) return
     const target = new URL(`${MAPBOX}/search/searchbox/v1/retrieve/${place[1]}`)
@@ -143,11 +144,17 @@ export async function navigationRequest(request: Request, dependencies: Dependen
   const tile = target.kind === 'tile'
   const ipLimited = await checkIpLimit(request, tile ? dependencies.MAP_RATE_LIMITER : dependencies.NAV_RATE_LIMITER, tile ? 'tiles' : 'routing')
   if (ipLimited) return ipLimited
-  const claims = await verifyRequest(request, new Uint8Array(), { audience: url.origin, replay: dependencies.replay, now: dependencies.now })
-  await requireRegistered(dependencies.REGISTRY, claims.identity)
+  const claims = await verifyRequest(request, new Uint8Array(), {
+    audience: url.origin,
+    replay: dependencies.replay,
+    now: dependencies.now,
+    authorize: (verified) => requireRegistered(dependencies.REGISTRY, verified.identity),
+  })
   const limiter: RateLimiter = tile ? dependencies.DEVICE_MAP_LIMITER : target.kind === 'directions' ? dependencies.DEVICE_DIRECTIONS_LIMITER : dependencies.DEVICE_SEARCH_LIMITER
   const deviceLimited = await checkLimit(limiter, `${target.kind}:${claims.identity}`)
   if (deviceLimited) return deviceLimited
+  const dailyLimited = await checkDailyQuota(dependencies.REGISTRY, `nav:${target.kind}`, dependencies.now)
+  if (dailyLimited) return dailyLimited
   const providerToken = dependencies.MAPBOX_API_TOKEN ? await dependencies.MAPBOX_API_TOKEN.get() : ''
   if (!providerToken) return errorResponse('unavailable', 'Navigation is not configured')
   target.url.searchParams.set('access_token', providerToken)

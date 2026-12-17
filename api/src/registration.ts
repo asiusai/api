@@ -6,6 +6,7 @@ import { type DeviceRecord, REGISTRATION_REQUIRED, REGISTRATION_TERMS, REGISTRAT
 import { verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
 import { readLimitedBody } from './body.ts'
 import type { RateLimiter } from './ip-limit.ts'
+import { checkDailyQuota, checkRegistrationIpQuota } from './quota.ts'
 
 export type RegistrationEnv = {
   REGISTRY: DurableObjectNamespace
@@ -15,6 +16,7 @@ export type RegistrationEnv = {
 }
 const LEGACY_OBJECT = 'devices'
 type RegisteredDevice = { registeredAt: number; terms: string; serial?: string; storage?: string; storageIssuedAt?: number }
+type QuotaEntry = { count: number; expiresAt: number }
 const json = <T>(response: Response) => response.json() as Promise<T>
 
 /**
@@ -30,6 +32,24 @@ export class DeviceRegistry {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
     const path = url.pathname
+    if (path === '/quota' && request.method === 'POST') {
+      const { bucket, limit, windowSeconds, now: requestedNow } = (await request.json()) as { bucket: string; limit: number; windowSeconds: number; now?: number }
+      const now = typeof requestedNow === 'number' && Number.isFinite(requestedNow) ? requestedNow : Date.now()
+      const windowMs = windowSeconds * 1000
+      const windowId = Math.floor(now / windowMs)
+      const expiresAt = (windowId + 1) * windowMs
+      const key = `q:${windowSeconds}:${windowId}:${bucket}`
+      const saved = await this.ctx.storage.get<QuotaEntry>(key)
+      const count = saved && saved.expiresAt > now ? saved.count : 0
+      if (count >= limit) {
+        return Response.json({ allowed: false, retryAfter: Math.max(1, Math.ceil((expiresAt - now) / 1000)) })
+      }
+      await this.ctx.storage.put(key, { count: count + 1, expiresAt } satisfies QuotaEntry)
+      const currentAlarm = await this.ctx.storage.getAlarm()
+      const nextPrune = expiresAt + 60_000
+      if (currentAlarm === null || currentAlarm > nextPrune) await this.ctx.storage.setAlarm(nextPrune)
+      return Response.json({ allowed: true })
+    }
     if (path === '/export') {
       // The retired single object: the records of one shard. Shards call it once.
       const shard = Number(url.searchParams.get('shard'))
@@ -65,7 +85,20 @@ export class DeviceRegistry {
     if (saved.storageIssuedAt !== undefined && (update.issuedAt < saved.storageIssuedAt || (update.issuedAt === saved.storageIssuedAt && update.storage !== saved.storage)))
       return errorResponse('conflict', 'A newer storage selection exists')
     await this.ctx.storage.put(key, { ...saved, storage: update.storage, storageIssuedAt: update.issuedAt } satisfies RegisteredDevice)
-    return Response.json({ storage: update.storage })
+    return Response.json({ storage: update.storage, updatedAt: update.issuedAt * 1000 })
+  }
+
+  async alarm() {
+    const now = Date.now()
+    const entries = await this.ctx.storage.list<QuotaEntry>({ prefix: 'q:' })
+    const expired: string[] = []
+    let next = Infinity
+    for (const [key, entry] of entries) {
+      if (entry.expiresAt <= now) expired.push(key)
+      else next = Math.min(next, entry.expiresAt + 60_000)
+    }
+    for (let i = 0; i < expired.length; i += 128) await this.ctx.storage.delete(expired.slice(i, i + 128))
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next)
   }
 
   /** Copies this shard's records from the retired single object once. */
@@ -142,8 +175,14 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   if (await limited(resource === 'registration' ? env.REGISTRATION_LIMITER : env.STORAGE_HOME_LIMITER, ip)) return errorResponse('rate_limited', 'Too many requests. Try again in one minute.', { retryAfter: 60 })
   const body = await readLimitedBody(request, MAX_REGISTRATION_BODY)
   if (!body) return errorResponse('payload_too_large', 'Request too large')
-  const claims = await verifyRequest(request, body, { audience: url.origin, replay, now })
-  if (claims.identity !== device) return errorResponse('forbidden', 'Only the device can change its registration')
+  const claims = await verifyRequest(request, body, {
+    audience: url.origin,
+    replay,
+    now,
+    authorize: (verified) => {
+      if (verified.identity !== device) fail('forbidden', 'Only the device can change its registration')
+    },
+  })
   let value: unknown
   try {
     value = JSON.parse(new TextDecoder().decode(body))
@@ -162,6 +201,10 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   const status = await shardFetch(env, 'device', device)
   if (!status.ok) return forward(status)
   if ((await json<{ registered: boolean }>(status)).registered) return Response.json(DeviceRegistration.parse({ registered: true, created: false }))
+  const ipQuota = await checkRegistrationIpQuota(env.REGISTRY, ip, now)
+  if (ipQuota) return ipQuota
+  const dailyQuota = await checkDailyQuota(env.REGISTRY, 'registration', now)
+  if (dailyQuota) return dailyQuota
   const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms }) })
   if (!created.ok) return forward(created)
   const result = await json<{ created: boolean }>(created)

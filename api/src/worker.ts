@@ -243,11 +243,11 @@ const relayRoomRoute = createRoute({
   path: '/v1/devices/{address}/relay/{identity}',
   tags: ['Relay'],
   summary: 'Join device relay (WebSocket)',
-  description: 'Upgrades to a WebSocket relay between a registered device (`address`) and an authorized peer (`identity`). Peers authenticate a challenge and encrypt messages end to end.',
+  description: 'Upgrades to a WebSocket relay between a device (`address`) and a peer (`identity`). Peers authenticate a challenge and encrypt messages end to end.',
   request: { params: DeviceRelayParams },
   responses: {
     101: { description: 'Switching Protocols (WebSocket established)' },
-    ...errorResponses(400, 403, 426, 429, 503),
+    ...errorResponses(400, 426, 429, 503),
   },
 })
 
@@ -295,12 +295,13 @@ export function createApiApp() {
   registerRoute(app, relayHandoffRoute, handleRelay)
 
   // Preserve exact 405 / 400 error codes on wrong methods or malformed subpaths.
+  // Register the more specific relay subpath before `/v1/devices/*`.
   app.all('/v1/registration/*', handleDevice)
+  app.all('/v1/devices/:address/relay/*', handleRelay)
   app.all('/v1/devices/*', handleDevice)
   app.all('/v1/nav/*', handleNav)
   app.all('/v1/turn/credentials', handleTurn)
   app.all(GNSS_EPHEMERIS_PATH, handleOrbits)
-  app.all('/v1/devices/:address/relay/*', handleRelay)
   app.all('/v1/pairing/*', handleRelay)
 
   app.notFound(() => errorResponse('not_found', 'Not found'))

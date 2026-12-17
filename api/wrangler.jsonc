@@ -13,6 +13,11 @@
       "binding": "MAPBOX_API_TOKEN",
       "store_id": "229247a0d899499590772f1afd9e7163",
       "secret_name": "MAPBOX_API_TOKEN"
+    },
+    {
+      "binding": "TURNSTILE_SECRET_KEY",
+      "store_id": "229247a0d899499590772f1afd9e7163",
+      "secret_name": "TURNSTILE_SECRET_KEY"
     }
   ],
   "workers_dev": false,
@@ -60,6 +65,9 @@
   ],
   "vars": {
     "TURN_CREDENTIAL_TTL_SECONDS": "3600",
-    "CLOUDFLARE_TURN_KEY_ID": "2aff32e1a0f7d6b2f2b780c5059eccf8"
+    "CLOUDFLARE_TURN_KEY_ID": "2aff32e1a0f7d6b2f2b780c5059eccf8",
+    // New device registrations need a Turnstile token for action register-device on these hostnames.
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAFgeohjKErtAzk5P",
+    "TURNSTILE_HOSTNAMES": "api.asius.ai"
   }
 }

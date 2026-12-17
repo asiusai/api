@@ -1,22 +1,32 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import worker from '../src/worker.ts'
 import { storageOrigin } from '../src/registration.ts'
 import { deviceRecord, REGISTRATION_TERMS, registryShard } from '../../auth/registration.ts'
 import { signedRequest, testIdentity, type TestIdentity } from '../../test/identity.ts'
-import { testEnv } from './env.ts'
+import { testEnv, turnstileFetch } from './env.ts'
+import type { Env } from '../src/env.ts'
 
 const API = 'https://api.asius.ai'
+afterEach(() => mock.restore())
 
-function setup() {
-  const { env, registry } = testEnv()
+function setup(overrides: Partial<Env> = {}) {
+  const { env, registry } = testEnv(overrides)
+  const siteverify = turnstileFetch()
+  spyOn(globalThis, 'fetch').mockImplementation(siteverify.handler)
   const call = (request: Request, ip = '192.0.2.1') => {
     request.headers.set('cf-connecting-ip', ip)
     return worker.fetch(request, env)
   }
-  const register = async (device: TestIdentity, ip = '192.0.2.1', body?: unknown, signer = device) =>
-    call(await signedRequest(signer, `${API}/v1/devices/${device.publicKey}/registration`, 'POST', body ?? { terms: REGISTRATION_TERMS }), ip)
+  /** `token`: the asius-turnstile-token header; by default a token that passes for this device. Null sends none. */
+  const register = async (device: TestIdentity, ip = '192.0.2.1', body?: unknown, signer = device, token: string | null = `pass:${device.publicKey}`) =>
+    call(await signedRequest(signer, `${API}/v1/devices/${device.publicKey}/registration`, 'POST', body ?? { terms: REGISTRATION_TERMS }, { headers: token === null ? {} : { 'asius-turnstile-token': token } }), ip)
   const status = async (device: TestIdentity) => (await call(new Request(`${API}/v1/devices/${device.publicKey}/registration`))).json()
-  return { env, registry, call, register, status }
+  const dailyCount = () => {
+    const quotas = registry.objects.get('quotas')
+    const entry = quotas ? [...quotas.storage.values.entries()].find(([key]) => key.startsWith('q:86400:') && key.endsWith(':daily:registration')) : undefined
+    return (entry?.[1] as { count: number } | undefined)?.count ?? 0
+  }
+  return { env, registry, call, register, status, siteverify, dailyCount }
 }
 const code = async (response: Response) => ((await response.json()) as { error: { code: string } }).error.code
 
@@ -80,7 +90,7 @@ test('the storage pointer: device-signed, newest signature wins, public read', a
 test('removed and unknown routes answer not_found in the one error shape, CORS without credentials', async () => {
   const s = setup()
   const device = await testIdentity()
-  for (const path of ['/', '/v1/registration', '/v1/registration/verify', `/v1/registration/${device.publicKey}`, '/v1/gnss/orbits', '/v1/nav/search/searchbox/v1/reverse', '/v1/nav/maps/styles/v1/mapbox/standard', '/v1/nav/maps/v4/mapbox.mapbox-streets-v8/1/0/0.vector.pbf']) {
+  for (const path of ['/', '/v1/registration', `/v1/registration/${device.publicKey}`, '/v1/gnss/orbits', '/v1/nav/search/searchbox/v1/reverse', '/v1/nav/maps/styles/v1/mapbox/standard', '/v1/nav/maps/v4/mapbox.mapbox-streets-v8/1/0/0.vector.pbf']) {
     const response = await s.call(new Request(`${API}${path}`, { headers: { origin: 'https://app.asius.ai' } }))
     expect([path, response.status]).toEqual([path, 404])
     expect(await response.json()).toEqual({ error: { code: 'not_found', message: 'Not found' } })
@@ -89,6 +99,7 @@ test('removed and unknown routes answer not_found in the one error shape, CORS w
   }
   const preflight = await s.call(new Request(`${API}/v1/turn/credentials`, { method: 'OPTIONS' }))
   expect(preflight.status).toBe(204)
+  expect(preflight.headers.get('access-control-allow-headers')).toContain('asius-turnstile-token')
   const health = await s.call(new Request(`${API}/health`))
   expect(await health.json()).toEqual({ service: 'asius-api', version: 'dev', status: 'ok' })
   expect(await (await s.call(new Request(`${API}/v1/registration/config`))).json()).toEqual({ configured: true, terms: REGISTRATION_TERMS, termsUrl: 'https://asius.ai/terms-of-service' })
@@ -110,17 +121,71 @@ test('the relay allows unregistered devices (rate-limited and key-authenticated 
 
 test('registration enforces 5/hour per IP without creating nonce objects for forbidden signers', async () => {
   const { env, nonces } = testEnv()
+  const siteverify = turnstileFetch()
+  spyOn(globalThis, 'fetch').mockImplementation(siteverify.handler)
+  const token = (device: TestIdentity) => ({ 'cf-connecting-ip': '192.0.2.50', 'asius-turnstile-token': `pass:${device.publicKey}` })
   const target = await testIdentity()
   const other = await testIdentity()
-  const forbidden = await worker.fetch(await signedRequest(other, `${API}/v1/devices/${target.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: { 'cf-connecting-ip': '192.0.2.50' } }), env)
+  const forbidden = await worker.fetch(await signedRequest(other, `${API}/v1/devices/${target.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: token(target) }), env)
   expect(forbidden.status).toBe(403)
   expect(nonces.objects.has(other.publicKey)).toBe(false)
   for (let i = 0; i < 5; i++) {
     const dev = await testIdentity()
-    const res = await worker.fetch(await signedRequest(dev, `${API}/v1/devices/${dev.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: { 'cf-connecting-ip': '192.0.2.50' } }), env)
+    const res = await worker.fetch(await signedRequest(dev, `${API}/v1/devices/${dev.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: token(dev) }), env)
     expect(res.status).toBe(201)
   }
   const sixth = await testIdentity()
-  const limited = await worker.fetch(await signedRequest(sixth, `${API}/v1/devices/${sixth.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: { 'cf-connecting-ip': '192.0.2.50' } }), env)
+  const limited = await worker.fetch(await signedRequest(sixth, `${API}/v1/devices/${sixth.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS }, { headers: token(sixth) }), env)
   expect([limited.status, await code(limited)]).toEqual([429, 'rate_limited'])
+  // The per-IP limit comes before siteverify.
+  expect(siteverify.calls).toHaveLength(5)
+})
+
+test('a new registration needs a Turnstile token that passes for this device', async () => {
+  const s = setup()
+  const device = await testIdentity()
+  const other = await testIdentity()
+  expect(await code(await s.register(device, undefined, undefined, device, null))).toBe('verification_required')
+  expect(await code(await s.register(device, undefined, undefined, device, 'x'.repeat(2049)))).toBe('verification_required')
+  expect(s.siteverify.calls).toHaveLength(0)
+  expect(await code(await s.register(device, undefined, undefined, device, 'fail'))).toBe('verification_failed')
+  // A token for another device (cData) does not register this one.
+  expect(await code(await s.register(device, undefined, undefined, device, `pass:${other.publicKey}`))).toBe('verification_failed')
+  const down = await s.register(device, undefined, undefined, device, 'down')
+  expect([down.status, await code(down)]).toEqual([503, 'unavailable'])
+  expect(await s.status(device)).toEqual({ registered: false })
+  // Failed tokens never count toward the global daily cap.
+  expect(s.dailyCount()).toBe(0)
+  expect((await s.register(device)).status).toBe(201)
+  expect(s.dailyCount()).toBe(1)
+  expect(s.siteverify.calls.at(-1)).toMatchObject({ secret: 'turnstile-secret', remoteip: '192.0.2.1', response: `pass:${device.publicKey}` })
+  // A registered device needs no new token.
+  const again = await s.register(device, undefined, undefined, device, null)
+  expect([again.status, await again.json()]).toEqual([200, { registered: true, created: false }])
+})
+
+test('registration fails closed without the Turnstile secret', async () => {
+  const s = setup({ TURNSTILE_SECRET_KEY: undefined })
+  const device = await testIdentity()
+  expect(await (await s.call(new Request(`${API}/v1/registration/config`))).json()).toMatchObject({ configured: false })
+  const refused = await s.register(device)
+  expect([refused.status, await code(refused)]).toEqual([503, 'unavailable'])
+  expect((await s.call(new Request(`${API}/v1/registration/verify?device=${device.publicKey}`))).status).toBe(503)
+  expect(s.siteverify.calls).toHaveLength(0)
+  expect(await s.status(device)).toEqual({ registered: false })
+})
+
+test('the verification frame binds the widget to one device', async () => {
+  const s = setup()
+  const device = await testIdentity()
+  const page = await s.call(new Request(`${API}/v1/registration/verify?device=${device.publicKey}`))
+  expect(page.status).toBe(200)
+  expect(page.headers.get('content-type')).toContain('text/html')
+  expect(page.headers.get('content-security-policy')).toContain("frame-src https://challenges.cloudflare.com")
+  const html = await page.text()
+  expect(html).toContain(`cData:"${device.publicKey}"`)
+  expect(html).toContain("action:'register-device'")
+  expect(html).toContain("type:'asius-verification'")
+  expect(html).toContain('sitekey:"1x00000000000000000000AA"')
+  expect((await s.call(new Request(`${API}/v1/registration/verify?device=%3Cscript%3E`))).status).toBe(400)
 })

@@ -1,8 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import worker from '../worker.ts'
-import { REGISTRATION_TERMS } from '../../../auth/registration.ts'
 import { signedRequest, testIdentity } from '../../../test/identity.ts'
-import { testEnv } from '../../test/env.ts'
+import { registerTestDevice, testEnv } from '../../test/env.ts'
 
 afterEach(() => mock.restore())
 const API = 'https://api.asius.ai'
@@ -15,7 +14,7 @@ test('TURN credentials for a registered device; one use per signature', async ()
   const signed = (method: 'POST' = 'POST', url = `${API}/v1/turn/credentials`, body?: unknown, headers: Record<string, string> = {}) =>
     signedRequest(device, url, method, body, { headers: { 'cf-connecting-ip': '192.0.2.1', ...headers } })
   expect((await worker.fetch(await signed(), env)).status).toBe(403)
-  await worker.fetch(await signed('POST', `${API}/v1/devices/${device.publicKey}/registration`, { terms: REGISTRATION_TERMS }), env)
+  await registerTestDevice(env, device.publicKey)
   const request = await signed()
   const response = await worker.fetch(request.clone(), env)
   expect(response.status).toBe(200)

@@ -23,17 +23,19 @@ async function sha256Hex(value: string): Promise<string> {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
+/** Counts one use, or with `peek` only checks that one use is left. */
 export async function consumeQuota(
   registry: DurableObjectNamespace,
   bucket: string,
   limit: number,
   windowSeconds: number,
   now = Date.now(),
+  peek = false,
 ): Promise<Response | undefined> {
   try {
     const response = (await registry.get(registry.idFromName(QUOTA_OBJECT)).fetch('https://registry/quota', {
       method: 'POST',
-      body: JSON.stringify({ bucket, limit, windowSeconds, now }),
+      body: JSON.stringify({ bucket, limit, windowSeconds, now, peek }),
     })) as unknown as Response
     if (!response.ok) return errorResponse('unavailable', 'Rate limits are unavailable. Please retry.', { retryAfter: 5 })
     const result = (await response.json()) as { allowed: boolean; retryAfter?: number }
@@ -53,6 +55,6 @@ export async function checkRegistrationIpQuota(registry: DurableObjectNamespace,
   return consumeQuota(registry, `reg-ip:${hashedIp}`, REGISTRATION_IP_HOURLY_LIMIT, HOUR_SECONDS, now)
 }
 
-export async function checkDailyQuota(registry: DurableObjectNamespace, kind: DailyQuotaKind, now = Date.now()): Promise<Response | undefined> {
-  return consumeQuota(registry, `daily:${kind}`, DAILY_LIMITS[kind], DAY_SECONDS, now)
+export async function checkDailyQuota(registry: DurableObjectNamespace, kind: DailyQuotaKind, now = Date.now(), peek = false): Promise<Response | undefined> {
+  return consumeQuota(registry, `daily:${kind}`, DAILY_LIMITS[kind], DAY_SECONDS, now, peek)
 }

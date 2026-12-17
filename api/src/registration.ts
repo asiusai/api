@@ -7,8 +7,9 @@ import { verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
 import { readLimitedBody } from './body.ts'
 import type { RateLimiter } from './ip-limit.ts'
 import { checkDailyQuota, checkRegistrationIpQuota } from './quota.ts'
+import { TURNSTILE_HEADER, type TurnstileEnv, turnstileConfigured, validTokenShape, verificationPage, verifyRegistrationToken } from './turnstile.ts'
 
-export type RegistrationEnv = {
+export type RegistrationEnv = TurnstileEnv & {
   REGISTRY: DurableObjectNamespace
   REGISTRATION_LIMITER: RateLimiter
   STORAGE_HOME_LIMITER: RateLimiter
@@ -33,7 +34,7 @@ export class DeviceRegistry {
     const url = new URL(request.url)
     const path = url.pathname
     if (path === '/quota' && request.method === 'POST') {
-      const { bucket, limit, windowSeconds, now: requestedNow } = (await request.json()) as { bucket: string; limit: number; windowSeconds: number; now?: number }
+      const { bucket, limit, windowSeconds, now: requestedNow, peek } = (await request.json()) as { bucket: string; limit: number; windowSeconds: number; now?: number; peek?: boolean }
       const now = typeof requestedNow === 'number' && Number.isFinite(requestedNow) ? requestedNow : Date.now()
       const windowMs = windowSeconds * 1000
       const windowId = Math.floor(now / windowMs)
@@ -44,6 +45,7 @@ export class DeviceRegistry {
       if (count >= limit) {
         return Response.json({ allowed: false, retryAfter: Math.max(1, Math.ceil((expiresAt - now) / 1000)) })
       }
+      if (peek === true) return Response.json({ allowed: true })
       await this.ctx.storage.put(key, { count: count + 1, expiresAt } satisfies QuotaEntry)
       const currentAlarm = await this.ctx.storage.getAlarm()
       const nextPrune = expiresAt + 60_000
@@ -149,14 +151,15 @@ export const DEVICE_PATH = /^\/v1\/devices\/([^/]+)\/(registration|storage)$/
 export const MAX_REGISTRATION_BODY = 16 * 1024
 
 /**
- * Registration and storage pointer routes: `/v1/registration/config`
+ * Registration and storage pointer routes: `/v1/registration/config`, `/v1/registration/verify` (Turnstile frame),
  * and `/v1/devices/<address>/{registration,storage}`.
  */
 export async function deviceRequest(request: Request, env: RegistrationEnv, replay: ReplayGuard, now = Date.now()): Promise<Response> {
   const url = new URL(request.url)
+  if (url.pathname === '/v1/registration/verify' && request.method === 'GET') return verificationPage(url, env)
   if (url.pathname === '/v1/registration/config') {
     if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
-    return Response.json(RegistrationConfig.parse({ configured: true, terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
+    return Response.json(RegistrationConfig.parse({ configured: turnstileConfigured(env), terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))
   }
   const [, device, resource] = DEVICE_PATH.exec(url.pathname) ?? []
   if (!device) return errorResponse('not_found', 'Not found')
@@ -201,8 +204,19 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   const status = await shardFetch(env, 'device', device)
   if (!status.ok) return forward(status)
   if ((await json<{ registered: boolean }>(status)).registered) return Response.json(DeviceRegistration.parse({ registered: true, created: false }))
+  // Fail closed: a new registration always needs a Turnstile token that Cloudflare accepts for this device.
+  if (!turnstileConfigured(env)) return errorResponse('unavailable', 'Device registration is not configured')
+  const token = request.headers.get(TURNSTILE_HEADER)
+  if (!validTokenShape(token)) return errorResponse('verification_required', 'Complete the verification in the app')
+  // The limits come before siteverify. Only a verified registration counts toward the global daily cap,
+  // so tokens that fail cannot use it up.
   const ipQuota = await checkRegistrationIpQuota(env.REGISTRY, ip, now)
   if (ipQuota) return ipQuota
+  const dailyLeft = await checkDailyQuota(env.REGISTRY, 'registration', now, true)
+  if (dailyLeft) return dailyLeft
+  const verified = await verifyRegistrationToken(env, token, ip, device)
+  if (verified === 'unavailable') return errorResponse('unavailable', 'Verification is unavailable. Please retry.', { retryAfter: 5 })
+  if (verified === 'failed') return errorResponse('verification_failed', 'Verification failed. Please retry.')
   const dailyQuota = await checkDailyQuota(env.REGISTRY, 'registration', now)
   if (dailyQuota) return dailyQuota
   const created = await shardFetch(env, 'register', device, { method: 'POST', body: JSON.stringify({ terms: registration.data.terms }) })

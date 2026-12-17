@@ -28,7 +28,12 @@ flowchart LR
   After connect, the device sends a volatile room `allowlist` of paired peer addresses and one-time admission tokens. The API rejects unknown peers before upgrade unless an admission is active.
   Relay rooms do not require registration.
 - **Registration.** Each device registers once with a device-signed request carrying the accepted terms version.
-  The API limits new registrations to 5 per IP per hour and enforces daily global quotas on paid services (registration, TURN, and navigation).
+  A new registration also needs a Cloudflare Turnstile token in the `asius-turnstile-token` header (the device signs the body, not this header).
+  The app gets the token from the `/v1/registration/verify?device=<address>` frame and passes it to the device.
+  The token must pass siteverify for action `register-device`, a hostname in `TURNSTILE_HOSTNAMES`, and cData equal to the device address.
+  Without the Turnstile settings, registration fails closed. A registered device needs no token.
+  The API limits new registrations to 5 per IP per hour before siteverify. Only verified registrations count toward the daily global quota, so failed tokens cannot use it up.
+  Daily global quotas also cover the paid services (TURN and navigation).
   Storage, TURN, and navigation require a registered device.
 - **Recordings.** Devices encrypt recordings before upload by default. Storage holds ciphertext and enforces quotas, retention, sharing, and public links.
 - **Bring your own storage.** A device can upload to a server that you operate. The API tells route viewers where each device stores its routes.
@@ -42,9 +47,10 @@ flowchart LR
 | `GET /health`, `GET /openapi.json` | Service status and OpenAPI 3.1 schema. |
 | `GET /v1/devices/{address}/relay/{identity}` | WebSocket relay room. `{address}` is the device address. Peers sign a challenge to join; the device controls access with a volatile `allowlist`. |
 | `GET /v1/pairing/{session}/{identity}` | Short-lived WebSocket room for QR pairing handoff between apps. |
-| `GET /v1/registration/config` | Registration terms and configuration status. |
+| `GET /v1/registration/config` | Registration terms and configuration status (`configured`: Turnstile is set up). |
+| `GET /v1/registration/verify?device={address}` | Turnstile frame for one device. It posts `{ type: 'asius-verification', device, token }` to its parent window. |
 | `GET /v1/devices/{address}/registration` | Registration state of a device. |
-| `POST /v1/devices/{address}/registration` | Register a device with a device-signed request and accepted terms version. Limited to 5 per IP per hour and a daily global quota. |
+| `POST /v1/devices/{address}/registration` | Register a device with a device-signed request, the accepted terms version, and a Turnstile token (`asius-turnstile-token`). Limited to 5 per IP per hour and a daily global quota. Errors `verification_required` and `verification_failed`. |
 | `GET`, `PUT /v1/devices/{address}/storage` | Read or set the storage server of a device. `PUT` needs a device signature. |
 | `POST /v1/turn/credentials` | Issue short-lived TURN credentials for live video. Needs a registered device signature and counts toward the daily quota. |
 | `GET /v1/gnss/ubx-mga-gps-eph` | Current GPS ephemerides as 76-byte UBX-MGA-GPS-EPH messages (`application/vnd.u-blox.ubx`), from public [BKG](https://igs.bkg.bund.de/) data. Needs no signature. |
@@ -89,7 +95,7 @@ bun test        # unit tests
 | `bun run check:api`, `bun run check:storage` | Builds each Worker without deploying it. |
 | `bun scripts/smoke.ts [origin]` | Checks a running API. The default origin is `https://api.asius.ai`. |
 
-The API starts without provider secrets. TURN and navigation need them. See [API configuration](#api-1).
+The API starts without provider secrets. TURN, navigation, and new device registrations need them. See [API configuration](#api-1).
 
 ## Self-hosted storage
 
@@ -112,7 +118,10 @@ The [API Wrangler file](api/wrangler.jsonc) sets these values for production.
 | --- | --- | --- |
 | `CLOUDFLARE_TURN_KEY` | Secret | Signs TURN credential requests. |
 | `MAPBOX_API_TOKEN` | Secret | Authenticates navigation and map requests. |
+| `TURNSTILE_SECRET_KEY` | Secret | Checks registration Turnstile tokens with siteverify. Without it, registration fails closed. |
 | `CLOUDFLARE_TURN_KEY_ID` | Public | Identifies the TURN key. |
+| `TURNSTILE_SITE_KEY` | Public | Turnstile widget of the verification frame. |
+| `TURNSTILE_HOSTNAMES` | Public | Comma-separated hostnames that siteverify must report (`api.asius.ai`). |
 | `TURN_CREDENTIAL_TTL_SECONDS` | Public | TURN credential lifetime in seconds. |
 
 Production reads secrets from Cloudflare Secrets Store. For local development, create each secret once. Wrangler prompts for the value.

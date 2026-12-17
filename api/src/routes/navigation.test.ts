@@ -1,9 +1,8 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import worker from '../worker.ts'
 import { mapResponse, providerRequest } from './navigation.ts'
-import { REGISTRATION_TERMS } from '../../../auth/registration.ts'
 import { signedRequest, testIdentity } from '../../../test/identity.ts'
-import { testEnv } from '../../test/env.ts'
+import { registerTestDevice, testEnv } from '../../test/env.ts'
 
 afterEach(() => mock.restore())
 const API = 'https://api.asius.ai'
@@ -63,7 +62,7 @@ test('a registered device gets search results; the provider token never leaves t
   const search = `${API}/v1/nav/search?q=Tartu&session=0123456789abcdef`
   const unregistered = await call(search)
   expect([unregistered.status, (await unregistered.json()).error.code]).toEqual([403, 'registration_required'])
-  expect((await call(`${API}/v1/devices/${device.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS })).status).toBe(201)
+  await registerTestDevice(env, device.publicKey)
   const response = await call(search)
   expect(response.status).toBe(200)
   expect(await response.json()).toEqual({ suggestions: [{ id: 'id1', name: 'Tartu', address: 'sk.test-token' }] })
@@ -78,7 +77,7 @@ test('tiles: absent coverage is empty, provider failures never pass through', as
   let tile: Response = new Response(null, { status: 404 })
   spyOn(globalThis, 'fetch').mockImplementation((async () => tile) as unknown as typeof globalThis.fetch)
   const call = async (url: string, method: 'GET' | 'POST' = 'GET', body?: unknown, headers?: Record<string, string>) => worker.fetch(await signedRequest(device, url, method, body, { headers: { 'cf-connecting-ip': '192.0.2.1', ...headers } }), env)
-  await call(`${API}/v1/devices/${device.publicKey}/registration`, 'POST', { terms: REGISTRATION_TERMS })
+  await registerTestDevice(env, device.publicKey)
   expect((await call(`${API}/v1/nav/tiles/1/0/0.pbf`)).status).toBe(204)
   tile = new Response('secret upstream text', { status: 500 })
   const failed = await call(`${API}/v1/nav/tiles/1/0/0.pbf`)

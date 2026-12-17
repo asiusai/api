@@ -3,6 +3,7 @@ import { DeviceRegistry } from '../src/registration.ts'
 import { Peer } from '../src/relay.ts'
 import { RequestNonces } from '../../auth/replay.ts'
 import type { Env } from '../src/env.ts'
+import { REGISTRATION_TERMS, registryFetch } from '../../auth/registration.ts'
 
 /** In-memory Durable Object storage. Requests to one object run one at a time, like the input gate. */
 export function memoryStorage() {
@@ -82,6 +83,9 @@ export function testEnv(overrides: Partial<Env> = {}) {
     CLOUDFLARE_TURN_KEY_ID: 'test-key-id',
     CLOUDFLARE_TURN_KEY: { get: async () => 'test-key' },
     TURN_CREDENTIAL_TTL_SECONDS: '3600',
+    TURNSTILE_SITE_KEY: '1x00000000000000000000AA',
+    TURNSTILE_SECRET_KEY: { get: async () => 'turnstile-secret' },
+    TURNSTILE_HOSTNAMES: 'api.asius.ai',
     ...overrides,
   } as unknown as Env
   const registry = memoryNamespace((state) => new DeviceRegistry(state, env))
@@ -89,4 +93,27 @@ export function testEnv(overrides: Partial<Env> = {}) {
   const peers = memoryNamespace((state) => new Peer(state))
   Object.assign(env, { REGISTRY: registry, NONCES: nonces, PEERS: peers })
   return { env, registry, nonces, peers }
+}
+
+/** Register a device in the registry directly, for tests of other routes. Registration tests use the HTTP route. */
+export async function registerTestDevice(env: Env, device: string) {
+  const response = (await registryFetch(env.REGISTRY, 'register', device, { method: 'POST', body: JSON.stringify({ terms: REGISTRATION_TERMS }) })) as unknown as Response
+  if (!response.ok) throw new Error(`Cannot register ${device}`)
+}
+
+/**
+ * A siteverify stand-in. Token `pass:<device>` passes for that device (cData), `fail` fails, `down` answers 500.
+ * Other requests go to `fallback`.
+ */
+export function turnstileFetch(fallback: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = async () => new Response('unexpected request', { status: 500 })) {
+  const calls: { response: string; remoteip?: string; secret: string }[] = []
+  const handler = async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) !== 'https://challenges.cloudflare.com/turnstile/v0/siteverify') return fallback(input, init)
+    const body = JSON.parse(String(init?.body)) as { response: string; remoteip?: string; secret: string }
+    calls.push(body)
+    if (body.response === 'down') return new Response('unavailable', { status: 500 })
+    const device = body.response.startsWith('pass:') ? body.response.slice(5) : ''
+    return Response.json({ success: !!device, action: 'register-device', hostname: 'api.asius.ai', cdata: device })
+  }
+  return { calls, handler: handler as typeof globalThis.fetch }
 }

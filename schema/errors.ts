@@ -12,6 +12,8 @@ export const ERROR_STATUS = {
   replayed_request: 401,
   forbidden: 403,
   registration_required: 403,
+  verification_required: 403,
+  verification_failed: 403,
   uploads_blocked: 403,
   not_found: 404,
   method_not_allowed: 405,

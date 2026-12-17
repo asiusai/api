@@ -1,6 +1,10 @@
 # Optional overrides for local development. Copy to .dev.vars beside this file.
 # Use the public identifiers from your own provider accounts.
 #CLOUDFLARE_TURN_KEY_ID=
+# Cloudflare's Turnstile test site key always passes. Its secret goes in the local Secrets Store.
+#TURNSTILE_SITE_KEY=1x00000000000000000000AA
+#TURNSTILE_HOSTNAMES=localhost
 
-# Configure CLOUDFLARE_TURN_KEY and MAPBOX_API_TOKEN
-# in Wrangler's local Secrets Store. See the repository README.
+# Configure CLOUDFLARE_TURN_KEY, MAPBOX_API_TOKEN, and TURNSTILE_SECRET_KEY
+# (test secret 1x0000000000000000000000000000000AA) in Wrangler's local Secrets Store.
+# Without TURNSTILE_SECRET_KEY, device registration fails closed. See the repository README.

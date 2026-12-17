@@ -33,7 +33,7 @@ export { RequestNonces } from '../../auth/replay.ts'
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PUT, OPTIONS',
-  'access-control-allow-headers': 'authorization, content-type',
+  'access-control-allow-headers': 'authorization, content-type, asius-turnstile-token',
   'access-control-expose-headers': 'retry-after, x-request-id',
   'access-control-max-age': '86400',
 }
@@ -72,8 +72,19 @@ const registrationConfigRoute = createRoute({
   path: '/v1/registration/config',
   tags: ['Registration'],
   summary: 'Registration configuration',
-  description: 'Returns whether registration is enabled and the current Asius terms version and URL.',
+  description: 'Returns whether registration is enabled (Turnstile is configured) and the current Asius terms version and URL.',
   responses: { 200: jsonContent(RegistrationConfig, 'Registration configuration') },
+})
+
+const registrationVerifyRoute = createRoute({
+  method: 'get',
+  path: '/v1/registration/verify',
+  tags: ['Registration'],
+  summary: 'Registration verification frame',
+  description:
+    'An HTML page for an iframe with the Cloudflare Turnstile widget for one device. It posts `{ type: "asius-verification", device, token }` to its parent window. An empty token means expired or failed.',
+  request: { query: z.object({ device: z.string() }) },
+  responses: { 200: { description: 'Verification page', content: { 'text/html': { schema: z.string() } } }, ...errorResponses(400, 503) },
 })
 
 const getRegistrationRoute = createRoute({
@@ -91,10 +102,12 @@ const postRegistrationRoute = createRoute({
   path: '/v1/devices/{address}/registration',
   tags: ['Registration'],
   summary: 'Register a device',
-  description: 'Registers a device using a device-signed request with the accepted terms version. Idempotent on retry.',
+  description:
+    'Registers a device using a device-signed request with the accepted terms version. A new registration needs a Cloudflare Turnstile token (action `register-device`, cData = device address) from `/v1/registration/verify` in the `asius-turnstile-token` header. Idempotent on retry: a registered device needs no token.',
   security: ASIUS_SIGNATURE_SECURITY,
   request: {
     params: AddressParam,
+    headers: z.object({ 'asius-turnstile-token': z.string().max(2048).optional() }),
     body: { required: true, content: { 'application/json': { schema: RegistrationRequest } } },
   },
   responses: {
@@ -280,6 +293,7 @@ export function createApiApp() {
   const handleRelay = (c: { req: { raw: Request }; env: Env }) => relayRequest(c.req.raw, c.env)
 
   registerRoute(app, registrationConfigRoute, handleDevice)
+  registerRoute(app, registrationVerifyRoute, handleDevice)
   registerRoute(app, getRegistrationRoute, handleDevice)
   registerRoute(app, postRegistrationRoute, handleDevice)
   registerRoute(app, getStorageHomeRoute, handleDevice)

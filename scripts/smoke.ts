@@ -22,6 +22,9 @@ async function check() {
   Health.parse(await (await ok(`${api}/health`)).json())
   if (!RegistrationConfig.parse(await (await ok(`${api}/v1/registration/config`)).json()).configured) throw new Error('Registration is not configured')
   if (RegistrationStatus.parse(await (await ok(`${api}/v1/devices/${publicKey}/registration`)).json()).registered) throw new Error('Unexpected registration state')
+  // New registrations need the Turnstile frame for the device.
+  const frame = await (await ok(`${api}/v1/registration/verify?device=${publicKey}`)).text()
+  if (!frame.includes(`cData:"${publicKey}"`) || !frame.includes("action:'register-device'")) throw new Error('Registration verification frame is wrong')
   const { publicKey: guestKey } = await generateKeypair()
   const room = await fetch(`${api}/v1/devices/${publicKey}/relay/${guestKey}`, {
     headers: { Upgrade: 'websocket', Connection: 'Upgrade', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': btoa(crypto.randomUUID().slice(0, 16)) },

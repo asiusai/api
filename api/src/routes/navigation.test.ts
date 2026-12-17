@@ -16,9 +16,12 @@ test('maps Asius navigation paths to fixed provider requests', () => {
   expect(target('/v1/nav/directions?from=24.75,59.43&to=26.72,58.38&bearing=90&alternatives=true&language=en')).toBe(
     'https://api.mapbox.com/directions/v5/mapbox/driving-traffic/24.75,59.43;26.72,58.38?geometries=geojson&overview=full&steps=true&banner_instructions=true&annotations=maxspeed&alternatives=true&language=en&bearings=90%2C90%3B',
   )
+  const longId = 'dXJuOm1ieGFkcjo'.padEnd(2048, 'A')
+  expect(target(`/v1/nav/places/${longId}?session=0123456789abcdef`)).toBe(`https://api.mapbox.com/search/searchbox/v1/retrieve/${longId}?session_token=0123456789abcdef`)
   expect(target('/v1/nav/tiles/14/9000/4000.pbf')).toBe('https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/14/9000/4000.vector.pbf')
   for (const path of [
     '/v1/nav/search?q=a&session=short',
+    `/v1/nav/places/${longId}A?session=0123456789abcdef`,
     '/v1/nav/search?q=a&session=0123456789abcdef&limit=11',
     '/v1/nav/search?q=a&session=0123456789abcdef&access_token=x',
     '/v1/nav/directions?from=24.75,59.43',
@@ -34,9 +37,9 @@ test('maps Asius navigation paths to fixed provider requests', () => {
 
 test('maps provider responses to the Asius shape only', () => {
   expect(mapResponse('search', { suggestions: [{ mapbox_id: 'id1', name: 'Tartu', place_formatted: 'Estonia', extra: 'x' }] })).toEqual({ suggestions: [{ id: 'id1', name: 'Tartu', address: 'Estonia' }] })
-  // A provider item that does not fit (no ID, too long) is skipped; the other results remain.
-  const valid = { mapbox_id: 'id2', name: 'Turu 34', full_address: 'Turu 34, Tartu' }
-  expect(mapResponse('search', { suggestions: [{ name: 'Turu 34' }, { mapbox_id: 'x'.repeat(513), name: 'Turu' }, valid, null] })).toEqual({ suggestions: [{ id: 'id2', name: 'Turu 34', address: 'Turu 34, Tartu' }] })
+  // Mapbox address IDs are longer than 512 characters. A provider item that does not fit is skipped; the other results remain.
+  const valid = { mapbox_id: 'a'.repeat(900), name: 'Turu 34', full_address: 'Turu 34, Tartu' }
+  expect(mapResponse('search', { suggestions: [{ name: 'Turu 34' }, { mapbox_id: 'x'.repeat(2049), name: 'Turu' }, valid, null] })).toEqual({ suggestions: [{ id: 'a'.repeat(900), name: 'Turu 34', address: 'Turu 34, Tartu' }] })
   expect(mapResponse('place', { features: [{ geometry: { coordinates: [26.7, 58.4] }, properties: { mapbox_id: 'id1', name: 'Tartu', full_address: 'Tartu, Estonia' } }] })).toEqual({ id: 'id1', name: 'Tartu', address: 'Tartu, Estonia', latitude: 58.4, longitude: 26.7 })
   const step = { distance: 10, duration: 2, name: 'Main', geometry: { coordinates: [[1, 2], [1, 3]] }, maneuver: { type: 'turn', modifier: 'left', instruction: 'Turn left', location: [1, 2], bearing_after: 4 }, bannerInstructions: [{ distanceAlongGeometry: 10, primary: { text: 'Main', type: 'turn', modifier: 'left', components: [] } }], intersections: [] }
   const directions = mapResponse('directions', { routes: [{ distance: 10, duration: 2, weight: 3, geometry: { coordinates: [[1, 2], [1, 3]] }, legs: [{ steps: [step], annotation: { maxspeed: [{ speed: 50, unit: 'km/h' }, { speed: 30, unit: 'mph' }, { unknown: true }] } }] }] })

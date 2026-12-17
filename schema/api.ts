@@ -43,7 +43,9 @@ export type NavLocation = z.infer<typeof NavLocation>
  * `GET /v1/nav/search?q=&session=&limit=1..10&language=&near=<lon>,<lat>`, signed by the device.
  * `session` (16..64 of `[A-Za-z0-9_-]`) groups the searches and the final place request of one search.
  */
-export const NavSuggestion = z.object({ id: z.string().min(1).max(512), name: z.string().max(512), address: z.string().max(1024) })
+/** Provider place IDs: Mapbox address IDs are longer than 512 characters. */
+export const NAV_PLACE_ID_MAX = 2048
+export const NavSuggestion = z.object({ id: z.string().min(1).max(NAV_PLACE_ID_MAX), name: z.string().max(512), address: z.string().max(1024) })
 export const NavSearchResult = z.object({ suggestions: NavSuggestion.array().max(10) })
 export type NavSearchResult = z.infer<typeof NavSearchResult>
 

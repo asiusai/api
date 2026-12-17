@@ -1,7 +1,7 @@
 import { errorResponse } from '../../../auth/errors.ts'
 import { requireRegistered } from '../../../auth/registration.ts'
 import { verifyRequest, type ReplayGuard } from '../../../auth/request-auth.ts'
-import { NAV_TILE_MAX_ZOOM, NavDirections, NavLocation, NavPlace, NavSearchResult, NavSuggestion, type NavRoute } from '../../../schema/api.ts'
+import { NAV_PLACE_ID_MAX, NAV_TILE_MAX_ZOOM, NavDirections, NavLocation, NavPlace, NavSearchResult, NavSuggestion, type NavRoute } from '../../../schema/api.ts'
 import type { Env } from '../env.ts'
 import { checkIpLimit, checkLimit, type RateLimiter } from '../ip-limit.ts'
 import { checkDailyQuota } from '../quota.ts'
@@ -44,7 +44,7 @@ export function providerRequest(url: URL): Target | undefined {
     target.search = new URLSearchParams({ q, session_token: query.get('session')!, limit, ...(language ? { language } : {}), ...(near ? { proximity: point(near)! } : {}) }).toString()
     return { url: target, kind: 'search' }
   }
-  const place = /^\/v1\/nav\/places\/([A-Za-z0-9._=-]{1,512})$/.exec(path)
+  const place = new RegExp(`^/v1/nav/places/([A-Za-z0-9._=-]{1,${NAV_PLACE_ID_MAX}})$`).exec(path)
   if (place) {
     if (!allowed(['session']) || !SESSION.test(query.get('session') ?? '')) return
     const target = new URL(`${MAPBOX}/search/searchbox/v1/retrieve/${place[1]}`)
@@ -92,7 +92,7 @@ export function mapResponse(kind: Target['kind'], body: any): unknown {
     const suggestions = (Array.isArray(body?.suggestions) ? body.suggestions : []).slice(0, 10).flatMap((item: any) => {
       const parsed = NavSuggestion.safeParse({ id: text(item?.mapbox_id), name: text(item?.name), address: text(item?.full_address) || text(item?.place_formatted) })
       if (parsed.success) return [parsed.data]
-      console.warn('navigation.suggestion_skipped', JSON.stringify({ type: text(item?.feature_type), issues: parsed.error.issues.map((issue) => `${issue.path.join('.')}:${issue.code}`) }))
+      console.warn('navigation.suggestion_skipped', JSON.stringify({ type: text(item?.feature_type), idLength: text(item?.mapbox_id).length, issues: parsed.error.issues.map((issue) => `${issue.path.join('.')}:${issue.code}`) }))
       return []
     })
     return NavSearchResult.parse({ suggestions })

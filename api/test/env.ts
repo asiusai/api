@@ -1,5 +1,6 @@
-import type { DurableObjectNamespace, DurableObjectState } from '@cloudflare/workers-types'
+import type { DurableObjectNamespace, DurableObjectState, WebSocket as Socket } from '@cloudflare/workers-types'
 import { DeviceRegistry } from '../src/registration.ts'
+import { Peer } from '../src/relay.ts'
 import { RequestNonces } from '../../auth/replay.ts'
 import type { Env } from '../src/env.ts'
 
@@ -37,7 +38,15 @@ export function memoryNamespace<T extends { fetch(request: Request): Promise<Res
         let entry = objects.get(name)
         if (!entry) {
           const storage = memoryStorage()
-          entry = { instance: create({ storage } as unknown as DurableObjectState), storage, queue: Promise.resolve() }
+          const sockets: Socket[] = []
+          const state = {
+            storage,
+            getWebSockets: () => sockets,
+            acceptWebSocket: (ws: Socket) => {
+              sockets.push(ws)
+            },
+          } as unknown as DurableObjectState
+          entry = { instance: create(state), storage, queue: Promise.resolve() }
           objects.set(name, entry)
         }
         const target = entry
@@ -52,7 +61,7 @@ export function memoryNamespace<T extends { fetch(request: Request): Promise<Res
 
 const allow = { limit: async () => ({ success: true }) }
 
-/** A test environment with in-memory registry and nonce objects and open rate limits. */
+/** A test environment with in-memory registry, nonce, and peer objects and open rate limits. */
 export function testEnv(overrides: Partial<Env> = {}) {
   const env = {
     REGISTRATION_LIMITER: allow,
@@ -77,6 +86,7 @@ export function testEnv(overrides: Partial<Env> = {}) {
   } as unknown as Env
   const registry = memoryNamespace((state) => new DeviceRegistry(state, env))
   const nonces = memoryNamespace((state) => new RequestNonces(state))
-  Object.assign(env, { REGISTRY: registry, NONCES: nonces, PEERS: {} })
-  return { env, registry, nonces }
+  const peers = memoryNamespace((state) => new Peer(state))
+  Object.assign(env, { REGISTRY: registry, NONCES: nonces, PEERS: peers })
+  return { env, registry, nonces, peers }
 }

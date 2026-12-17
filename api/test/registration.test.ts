@@ -97,9 +97,13 @@ test('removed and unknown routes answer not_found in the one error shape, CORS w
 test('the relay allows unregistered devices (rate-limited and key-authenticated without registration)', async () => {
   const s = setup()
   const device = await testIdentity()
-  const response = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${device.publicKey}`, { headers: { upgrade: 'websocket' } }))
-  expect(response.status).not.toBe(403)
-  // Non-GET relay request hits relay fallback (426 upgrade_required), not device handler (404).
+  const guest = await testIdentity()
+  // Guest upgrade on an offline unregistered device reaches Peer DO (503 device_offline), never 403 or 500.
+  const guestUpgrade = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${guest.publicKey}`, { headers: { upgrade: 'websocket' } }))
+  expect([guestUpgrade.status, await code(guestUpgrade)]).toEqual([503, 'device_offline'])
+  // Requests without WebSocket upgrade hit the relay handler (426 upgrade_required), not 403 or the device handler (404).
+  const noUpgrade = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${device.publicKey}`))
+  expect([noUpgrade.status, await code(noUpgrade)]).toEqual([426, 'upgrade_required'])
   const badMethod = await s.call(new Request(`${API}/v1/devices/${device.publicKey}/relay/${device.publicKey}`, { method: 'POST' }))
   expect([badMethod.status, await code(badMethod)]).toEqual([426, 'upgrade_required'])
 })

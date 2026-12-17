@@ -25,7 +25,11 @@ flowchart LR
   The services authenticate signed requests. They have no accounts or passwords.
 - **Relay.** The API forwards messages between a device and its paired apps. Peers encrypt messages end to end.
   The API sees identities, timing, and message sizes, but not content.
-- **Registration.** Each device receives a factory-signed ML-DSA-65 certificate during production and registers once with a device-signed request carrying that certificate. Unregistered devices cannot use the relay or storage.
+  After connect, the device sends a volatile room `allowlist` of paired peer addresses and one-time admission tokens. The API rejects unknown peers before upgrade unless an admission is active.
+  Relay rooms do not require registration.
+- **Registration.** Each device registers once with a device-signed request carrying the accepted terms version.
+  The API limits new registrations to 5 per IP per hour and enforces daily global quotas on paid services (registration, TURN, and navigation).
+  Storage, TURN, and navigation require a registered device.
 - **Recordings.** Devices encrypt recordings before upload by default. Storage holds ciphertext and enforces quotas, retention, sharing, and public links.
 - **Bring your own storage.** A device can upload to a server that you operate. The API tells route viewers where each device stores its routes.
 
@@ -35,34 +39,33 @@ flowchart LR
 
 | Path | Purpose |
 | --- | --- |
-| `GET /health` | Service status. |
-| `GET /v1/room/<room>/<identity>` | WebSocket relay room. The room is the device address. Peers sign a challenge to join. |
-| `GET /v1/handoff/<room>/<identity>` | Short-lived WebSocket room for pairing a new app. |
+| `GET /health`, `GET /openapi.json` | Service status and OpenAPI 3.1 schema. |
+| `GET /v1/devices/{address}/relay/{identity}` | WebSocket relay room. `{address}` is the device address. Peers sign a challenge to join; the device controls access with a volatile `allowlist`. |
+| `GET /v1/pairing/{session}/{identity}` | Short-lived WebSocket room for QR pairing handoff between apps. |
 | `GET /v1/registration/config` | Registration terms and configuration status. |
-| `GET /v1/devices/<address>/registration` | Registration state of a device. |
-| `POST /v1/devices/<address>/registration` | Register a device with a device-signed request and accepted terms version. |
-| `GET`, `PUT /v1/devices/<address>/storage` | Read or set the storage server of a device. `PUT` needs a device signature. |
-| `POST /v1/turn/credentials` | Issue short-lived TURN credentials for live video. |
+| `GET /v1/devices/{address}/registration` | Registration state of a device. |
+| `POST /v1/devices/{address}/registration` | Register a device with a device-signed request and accepted terms version. Limited to 5 per IP per hour and a daily global quota. |
+| `GET`, `PUT /v1/devices/{address}/storage` | Read or set the storage server of a device. `PUT` needs a device signature. |
+| `POST /v1/turn/credentials` | Issue short-lived TURN credentials for live video. Needs a registered device signature and counts toward the daily quota. |
 | `GET /v1/gnss/ubx-mga-gps-eph` | Current GPS ephemerides as 76-byte UBX-MGA-GPS-EPH messages (`application/vnd.u-blox.ubx`), from public [BKG](https://igs.bkg.bund.de/) data. Needs no signature. |
 | `GET /v1/nav/locate` | Coarse network position (about 1 km). Needs no signature. |
-| `GET /v1/nav/search`, `/v1/nav/places/<id>`, `/v1/nav/directions`, `/v1/nav/tiles/<z>/<x>/<y>.pbf` | Authenticated Asius navigation search, routing, and street vector tiles. |
+| `GET /v1/nav/search`, `/v1/nav/places/{id}`, `/v1/nav/directions`, `/v1/nav/tiles/{z}/{x}/{y}.pbf` | Authenticated Asius navigation search, routing, and street vector tiles. Needs a registered device signature and counts toward daily quotas. |
 
 ### Storage
 
-All `/v1/<owner>/...` requests need a single `Authorization: Asius ...` signature from the device or an authorized app. `<owner>` is the device address. Errors use `{error: {code, message}}` with `x-request-id`.
+Requests to `/v1/{address}/...` need an `Authorization: Asius ...` signature from the device or an authorized app, except reads and download presigns for published recordings. `{address}` is the device address. Errors use `{error: {code, message}}` with `x-request-id`.
 
 | Path | Purpose |
 | --- | --- |
-| `GET /health`, `GET /v1/config` | Service status and public sharing keys. |
-| `GET`, `PUT /v1/<owner>/access` | Read or change which apps can read the recordings. |
-| `GET /v1/<owner>/storage` | Usage, quota, retention, and preserved recordings. |
-| `POST /v1/<owner>/uploads`, `POST /v1/<owner>/uploads/complete` | Reserve space and get upload URLs, then confirm the upload. |
-| `POST /v1/<owner>/downloads` | Get signed download URLs (one or many files). |
-| `GET /v1/<owner>/recordings`, `GET /v1/<owner>/recordings/<recording>/files` | List generic recordings and their files. |
-| `GET`, `PUT`, `DELETE /v1/<owner>/recordings/<recording>` | Read, write, or delete a recording summary. Only the device writes it. Device owners can delete it. |
-| `PUT /v1/<owner>/recordings/<recording>/preservation` | Keep a recording past the retention period. |
-| `GET`, `PUT /v1/<owner>/recordings/<recording>/public` | Read or change the public link of a recording. |
-| `GET /v1/published/<owner>/<recording>` | Read a public recording. Needs no signature. |
+| `GET /health`, `GET /openapi.json`, `GET /v1/config` | Service status, OpenAPI 3.1 schema, and public sharing keys. |
+| `GET`, `PUT /v1/{address}/access` | Read or change which apps can read the recordings. |
+| `GET /v1/{address}/storage` | Usage, quota, retention, and preserved recordings. |
+| `POST /v1/{address}/uploads/presign`, `POST /v1/{address}/uploads/complete` | Reserve space and get upload URLs, then confirm the upload. |
+| `POST /v1/{address}/downloads/presign` | Get signed download URLs (one or many files). Works without a signature for published recordings. |
+| `GET /v1/{address}/recordings`, `GET /v1/{address}/recordings/{recording}/files` | List recordings and their files. Listing files works without a signature for published recordings. |
+| `GET`, `PUT`, `DELETE /v1/{address}/recordings/{recording}` | Read, write, or delete a recording summary. Only the device writes it. Authorized apps can delete it. `GET` works without a signature for published recordings. |
+| `PUT /v1/{address}/recordings/{recording}/preservation` | Keep a recording past the retention period. |
+| `GET`, `PUT /v1/{address}/recordings/{recording}/publication` | Read or change the public sharing state of a recording. |
 
 An operator can block uploads from an owner or give it a custom quota. The policy is in `<owner>/usage.json`.
 A blocked owner gets HTTP 403 for every write that needs more space. Stored recordings, downloads, public links, and deletion keep working.
@@ -86,7 +89,7 @@ bun test        # unit tests
 | `bun run check:api`, `bun run check:storage` | Builds each Worker without deploying it. |
 | `bun scripts/smoke.ts [origin]` | Checks a running API. The default origin is `https://api.asius.ai`. |
 
-The API starts without provider secrets. Registration, TURN, and navigation need them. See [API configuration](#api-1).
+The API starts without provider secrets. TURN and navigation need them. See [API configuration](#api-1).
 
 ## Self-hosted storage
 

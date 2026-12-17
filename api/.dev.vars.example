@@ -1,7 +1,6 @@
 # Optional overrides for local development. Copy to .dev.vars beside this file.
 # Use the public identifiers from your own provider accounts.
 #CLOUDFLARE_TURN_KEY_ID=
-#FACTORY_PUBLIC_KEYS=
 
 # Configure CLOUDFLARE_TURN_KEY and MAPBOX_API_TOKEN
 # in Wrangler's local Secrets Store. See the repository README.

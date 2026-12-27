@@ -20,6 +20,7 @@ import {
 } from '../../schema/api.ts'
 import { ASIUS_SIGNATURE_SECURITY, errorResponses, jsonContent, registerAsiusSecurity, registerRoute } from '../../schema/openapi.ts'
 import type { Env } from './env.ts'
+import { faviconIcoResponse, iconSvgResponse } from './mcp/icon.ts'
 import {
   authorizationServerMetadata,
   handleAuthorize,
@@ -321,6 +322,9 @@ export function createApiApp() {
   registerRoute(app, relayHandoffRoute, handleRelay)
 
   // MCP OAuth 2.1 discovery, authorization bridge, and Streamable HTTP endpoint.
+  app.get('/icon.svg', () => iconSvgResponse())
+  app.get('/favicon.svg', () => iconSvgResponse())
+  app.get('/favicon.ico', () => faviconIcoResponse())
   app.get('/.well-known/oauth-protected-resource', (c) => protectedResourceMetadata(c.req.raw))
   app.get('/.well-known/oauth-protected-resource/mcp', (c) => protectedResourceMetadata(c.req.raw))
   app.get('/.well-known/oauth-authorization-server', (c) => authorizationServerMetadata(c.req.raw))

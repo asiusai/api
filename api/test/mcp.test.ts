@@ -340,6 +340,64 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
     expect(refreshRes.status).toBe(200)
     const refreshed = (await refreshRes.json()) as { access_token: string }
     expect(decodeAgentToken(refreshed.access_token)).toMatchObject({ seed: agentSeed, device })
+
+    // 9. Gemini registering as "Google" on oauth-redirect.googleusercontent.com displays as "Gemini"
+    const geminiReg = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ client_name: 'Google', redirect_uris: ['https://oauth-redirect.googleusercontent.com/r/asius'] }),
+      }),
+      env,
+    )
+    expect(geminiReg.status).toBe(201)
+    const geminiClient = (await geminiReg.json()) as { client_id: string; client_name: string }
+    expect(geminiClient.client_name).toBe('Gemini')
+    const geminiAuth = await worker.fetch(
+      new Request(
+        `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent(geminiClient.client_id)}&redirect_uri=${encodeURIComponent('https://oauth-redirect.googleusercontent.com/r/asius')}&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      env,
+    )
+    expect(geminiAuth.status).toBe(302)
+    const geminiReqId = new URL(geminiAuth.headers.get('location')!).searchParams.get('request')!
+    const geminiInfo = (await (await worker.fetch(new Request(`https://api.asius.ai/oauth/request?request=${geminiReqId}`), env)).json()) as { clientName: string }
+    expect(geminiInfo.clientName).toBe('Gemini')
+
+    // 10. ChatGPT CIMD succeeds on same-provider host even if upstream blocks Worker fetch, and rejects mismatched hosts
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async () => new Response('blocked', { status: 403 })) as unknown as typeof fetch
+    try {
+      const chatgptAuth = await worker.fetch(
+        new Request(
+          `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent('https://chatgpt.com/oauth/uM0h1EIwgsEt/client.json')}&redirect_uri=${encodeURIComponent('https://chatgpt.com/connector/oauth/uM0h1EIwgsEt')}&scope=storage+read+write&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent('https://api.asius.ai/mcp')}&state=oauth_s_123`,
+        ),
+        env,
+      )
+      expect(chatgptAuth.status).toBe(302)
+      const chatgptReqId = new URL(chatgptAuth.headers.get('location')!).searchParams.get('request')!
+      const chatgptInfo = (await (await worker.fetch(new Request(`https://api.asius.ai/oauth/request?request=${chatgptReqId}`), env)).json()) as { clientName: string }
+      expect(chatgptInfo.clientName).toBe('ChatGPT')
+
+      const badHostAuth = await worker.fetch(
+        new Request(
+          `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent('https://chatgpt.com/oauth/uM0h1EIwgsEt/client.json')}&redirect_uri=${encodeURIComponent('https://evil.example/cb')}&code_challenge=${challenge}&code_challenge_method=S256`,
+        ),
+        env,
+      )
+      expect(badHostAuth.status).toBe(400)
+    } finally {
+      globalThis.fetch = origFetch
+    }
+
+    // 11. API icon routes return full-bleed SVG and ICO
+    const svgRes = await worker.fetch(new Request('https://api.asius.ai/icon.svg'), env)
+    expect(svgRes.status).toBe(200)
+    expect(svgRes.headers.get('content-type')).toContain('image/svg+xml')
+    expect(await svgRes.text()).not.toContain('rx=')
+    const icoRes = await worker.fetch(new Request('https://api.asius.ai/favicon.ico'), env)
+    expect(icoRes.status).toBe(200)
+    expect(icoRes.headers.get('content-type')).toBe('image/x-icon')
   })
 
   test('Capnp log parser lists services, queries logs, queries CAN, and analyzes segments', () => {

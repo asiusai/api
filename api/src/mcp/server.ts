@@ -43,6 +43,7 @@ type ToolContext = {
   identity: AgentIdentity
   env: McpEnv
   clientIp: string
+  requestOrigin: string
   deps: McpDependencies
   withDevice: <T>(fn: (client: AgentDeviceClient) => Promise<T>) => Promise<T>
   withStorage: <T>(fn: (storage: AgentStorageClient) => Promise<T>) => Promise<T>
@@ -714,7 +715,16 @@ async function handleJsonRpcMessage(msg: unknown, ctx: ToolContext): Promise<Rec
     return jsonRpcResult(id, {
       protocolVersion,
       capabilities: { tools: {} },
-      serverInfo: { name: 'asius-device', version: '1.0.0' },
+      serverInfo: {
+        name: 'asius-device',
+        title: 'Asius',
+        version: '1.0.0',
+        websiteUrl: 'https://asius.ai',
+        icons: [
+          { src: `${ctx.requestOrigin}/icon.svg`, mimeType: 'image/svg+xml', sizes: ['any'] },
+          { src: 'https://asius.ai/apple-touch-icon.png', mimeType: 'image/png', sizes: ['180x180'] },
+        ],
+      },
       instructions: `Connected to Asius device ${ctx.payload.device}. Route and log tools work even while the device is offline. Device write, file, and command tools require the device to be online and disengaged.`,
     })
   }
@@ -806,6 +816,7 @@ export async function mcpRequest(request: Request, env: McpEnv, deps: McpDepende
     identity,
     env,
     clientIp,
+    requestOrigin,
     deps,
     withDevice: async (fn) => {
       const client = new AgentDeviceClient(payload.device, identity, connector)

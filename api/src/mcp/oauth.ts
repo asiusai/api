@@ -18,8 +18,9 @@ const AUTH_CODE_TTL_MS = 60_000
 const DCR_CLIENT_TTL_MS = 30 * 86_400_000
 const ACCESS_TOKEN_TTL_SECONDS = 3600
 
-// Standard public redirect URIs used by major web MCP hosts when connecting without DCR.
+// Standard public redirect hosts used by major web MCP hosts.
 const KNOWN_PUBLIC_REDIRECT_HOSTS = new Set([
+  'oauth-redirect.googleusercontent.com',
   'vertexaisearch.cloud.google.com',
   'claude.ai',
   'chatgpt.com',
@@ -140,16 +141,38 @@ function originOf(request: Request): string {
   return `${url.protocol}//${url.host}`
 }
 
+function providerGroup(hostname: string): 'claude' | 'chatgpt' | 'gemini' | undefined {
+  const host = hostname.toLowerCase()
+  if (host === 'claude.ai') return 'claude'
+  if (host === 'chatgpt.com' || host === 'chat.openai.com') return 'chatgpt'
+  if (host === 'oauth-redirect.googleusercontent.com' || host === 'vertexaisearch.cloud.google.com' || host === 'gemini.google.com') return 'gemini'
+  return undefined
+}
+
 function friendlyHostName(uri: string): string {
   try {
     const host = new URL(uri).hostname.toLowerCase()
-    if (host === 'claude.ai') return 'Claude'
-    if (host === 'chatgpt.com' || host === 'chat.openai.com') return 'ChatGPT'
-    if (host === 'vertexaisearch.cloud.google.com' || host === 'gemini.google.com') return 'Gemini'
+    const group = providerGroup(host)
+    if (group === 'claude') return 'Claude'
+    if (group === 'chatgpt') return 'ChatGPT'
+    if (group === 'gemini') return 'Gemini'
     return host
   } catch {
     return 'AI agent'
   }
+}
+
+function normalizeClientName(rawName: string | undefined, redirectUri: string): string {
+  const trimmed = rawName?.trim()
+  try {
+    const group = providerGroup(new URL(redirectUri).hostname)
+    if (group === 'gemini' && (!trimmed || trimmed.toLowerCase() === 'google')) return 'Gemini'
+    if (group === 'chatgpt' && (!trimmed || trimmed.toLowerCase() === 'openai')) return 'ChatGPT'
+    if (group === 'claude' && (!trimmed || trimmed.toLowerCase() === 'anthropic')) return 'Claude'
+  } catch {
+    // Fall back to trimmed name or host below.
+  }
+  return trimmed || friendlyHostName(redirectUri)
 }
 
 async function fetchCimdClient(clientId: string): Promise<DcrClient | undefined> {
@@ -165,7 +188,7 @@ async function fetchCimdClient(clientId: string): Promise<DcrClient | undefined>
   const timer = setTimeout(() => controller.abort(), 5000)
   try {
     const response = await fetch(url.toString(), {
-      headers: { accept: 'application/json' },
+      headers: { accept: 'application/json', 'user-agent': 'Asius-MCP-OAuth/1.0 (+https://api.asius.ai)' },
       redirect: 'error',
       signal: controller.signal,
     })
@@ -196,13 +219,36 @@ async function resolveClient(env: OAuthEnv, clientId: string, redirectUri: strin
   if (!isValidRedirectUri(redirectUri)) return undefined
   if (clientId.startsWith('https://')) {
     const cimd = await fetchCimdClient(clientId)
-    if (!cimd || !cimd.redirectUris.includes(redirectUri)) return undefined
-    return { clientId: cimd.clientId, clientName: cimd.clientName }
+    if (cimd) {
+      if (!cimd.redirectUris.includes(redirectUri)) return undefined
+      return { clientId: cimd.clientId, clientName: normalizeClientName(cimd.clientName, redirectUri) }
+    }
+    // Upstream WAFs (for example Cloudflare Bot Management on chatgpt.com) can block Worker-to-Worker CIMD fetches.
+    // Allow fallback only when client_id and redirect_uri are both https on the same known public AI host group.
+    try {
+      const clientUrl = new URL(clientId)
+      const redirectUrl = new URL(redirectUri)
+      const clientGroup = providerGroup(clientUrl.hostname)
+      const redirectGroup = providerGroup(redirectUrl.hostname)
+      if (
+        clientUrl.protocol === 'https:' &&
+        redirectUrl.protocol === 'https:' &&
+        clientUrl.pathname &&
+        clientUrl.pathname !== '/' &&
+        clientGroup &&
+        clientGroup === redirectGroup
+      ) {
+        return { clientId, clientName: friendlyHostName(redirectUri) }
+      }
+    } catch {
+      return undefined
+    }
+    return undefined
   }
   if (clientId.startsWith('dcr_')) {
     const dcr = await storeGet<DcrClient>(env, 'dcr', `dcr:${clientId}`)
     if (!dcr || !dcr.redirectUris.includes(redirectUri)) return undefined
-    return { clientId: dcr.clientId, clientName: dcr.clientName }
+    return { clientId: dcr.clientId, clientName: normalizeClientName(dcr.clientName, redirectUri) }
   }
   const parsed = new URL(redirectUri)
   if (isLoopbackHost(parsed.hostname) || KNOWN_PUBLIC_REDIRECT_HOSTS.has(parsed.hostname.toLowerCase())) {
@@ -265,7 +311,7 @@ export async function handleRegister(request: Request, env: OAuthEnv): Promise<R
     return oauthError(400, 'invalid_redirect_uri', 'Redirect URIs must use https or loopback http')
   }
   const clientId = `dcr_${randomHex(16)}`
-  const clientName = parsed.data.client_name ?? friendlyHostName(parsed.data.redirect_uris[0])
+  const clientName = normalizeClientName(parsed.data.client_name, parsed.data.redirect_uris[0])
   const record: DcrClient = { clientId, clientName, redirectUris: parsed.data.redirect_uris }
   await storePut(env, 'dcr', `dcr:${clientId}`, record, DCR_CLIENT_TTL_MS)
   return Response.json(

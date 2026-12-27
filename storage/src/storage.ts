@@ -1,3 +1,4 @@
+import { fail } from '../../auth/errors.ts'
 import { DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS, PresignedUrl, StoredObject } from '../../schema/storage.ts'
 import { createHash } from 'node:crypto'
 
@@ -213,7 +214,11 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     ]
     if (cursor) query.push(['continuation-token', cursor])
     const response = await signedFetch('GET', '', { query })
-    if (!response.ok) throw new Error(`S3 list failed: ${response.status} ${await response.text()}`)
+    if (!response.ok) {
+      const text = await response.text()
+      if (cursor && response.status === 400) fail('bad_request', 'Invalid cursor')
+      throw new Error(`S3 list failed: ${response.status} ${text}`)
+    }
 
     const xml = await response.text()
     const contents = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]

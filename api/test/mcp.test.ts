@@ -152,8 +152,12 @@ function fakeEncryptedDevice(deviceSeed: string, rpcHandler: (method: string, pa
                 ['encrypt', 'decrypt'],
               )
               emit({ type: 'peer', from: device.publicKey, to: callerIdentity, payload: JSON.stringify(welcome) })
-              // Also push an initial liveState event via encrypted data frame.
-              const liveBody = JSON.stringify({ type: 'event', name: 'liveState', payload: { deviceName: 'Bench Dragon', busy: null, os: { version: '0.1' } } })
+              // Push an initial liveState event in the exact vamosd status_stream.py baseline shape.
+              const liveBody = JSON.stringify({
+                type: 'event',
+                name: 'liveState',
+                payload: { stream: 'test', sequence: 1, base: null, full: true, changes: { deviceName: 'Bench Dragon', busy: null, os: { version: '0.1' } } },
+              })
               const n = ++tx
               const hdr = { v: 7, type: 'data', from: device.publicKey, to: callerIdentity, transport: 'web', sid, n }
               const iv = new Uint8Array(12)
@@ -562,19 +566,51 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
     expect(toolNames).toContain('run_command')
     expect(toolNames).toContain('analyze_route')
 
+    const parseTool = (rpcRes: { result?: any }) => {
+      expect(rpcRes.result.structuredContent).toBeUndefined()
+      return JSON.parse(rpcRes.result.content[0].text)
+    }
+
     const state = await callMcp({ method: 'tools/call', params: { name: 'get_device_state', arguments: {} } })
     expect(state.result.isError).toBe(false)
-    expect(state.result.structuredContent.liveState.deviceName).toBe('Bench Dragon')
+    expect(parseTool(state).liveState.deviceName).toBe('Bench Dragon')
+
+    // Strict schema rejects unrecognized keys with a concise error string (not raw Zod JSON array).
+    const badArgs = await callMcp({ method: 'tools/call', params: { name: 'get_params', arguments: { keys: ['GitBranch'] } } })
+    expect(badArgs.result.isError).toBe(true)
+    expect(badArgs.result.content[0].text).toContain('Unrecognized argument(s): keys')
 
     const exec = await callMcp({ method: 'tools/call', params: { name: 'run_command', arguments: { command: 'uname -a' } } })
-    expect(exec.result.structuredContent.stdout).toBe('ran:uname -a')
+    expect(parseTool(exec).stdout).toBe('ran:uname -a')
 
     const routes = await callMcp({ method: 'tools/call', params: { name: 'list_routes', arguments: {} } })
-    expect(routes.result.structuredContent.routes[0].recordingId).toBe('route_1')
+    expect(parseTool(routes).routes[0].recordingId).toBe('route_1')
 
     const analysis = await callMcp({ method: 'tools/call', params: { name: 'analyze_route', arguments: { route_id: 'route_1' } } })
-    expect(analysis.result.structuredContent.segments[0].speedMps.max).toBe(20)
-    expect(analysis.result.structuredContent.segments[0].errors[0].message).toContain('test fault')
+    const analysisData = parseTool(analysis)
+    expect(analysisData.segments[0].speedMps.max).toBe(20)
+    expect(analysisData.segments[0].errors[0].message).toContain('test fault')
+
+    // Segment 1 log where initData is at t=0 and segment events start at t=60s reports segment-relative t=0..2 and routeOffsetSec=60.
+    const seg1Init = new capnp.Message()
+    const seg1InitRoot = seg1Init.initRoot(Log.Event)
+    seg1InitRoot.setLogMonoTime(capnp.Uint64.fromNumber(1_000_000_000))
+    seg1InitRoot.setValid(true)
+    seg1InitRoot.initInitData()
+    const seg1Car = new capnp.Message()
+    const seg1CarRoot = seg1Car.initRoot(Log.Event)
+    seg1CarRoot.setLogMonoTime(capnp.Uint64.fromNumber(61_500_000_000))
+    seg1CarRoot.setValid(true)
+    seg1CarRoot.initCarState().setVEgo(15)
+    const seg1Bytes = new Uint8Array([
+      ...new Uint8Array(seg1Init.toArrayBuffer()),
+      ...new Uint8Array(seg1Car.toArrayBuffer()),
+    ])
+    const seg1Query = queryLog(seg1Bytes, { services: ['carState', 'notAService'], startSec: 0, endSec: 2, fields: ['vEgo'] })
+    expect(seg1Query.count).toBe(1)
+    expect(seg1Query.routeOffsetSec).toBe(60.5)
+    expect(seg1Query.records[0].t).toBe(0)
+    expect(seg1Query.unknownServices).toEqual(['notAService'])
   })
 })
 

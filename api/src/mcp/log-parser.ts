@@ -132,31 +132,85 @@ function extractEventPayload(event: Log.Event, service: string): unknown {
   return capnpToPlain((event as unknown as Record<string, () => unknown>)[getter]())
 }
 
-function pickFields(value: unknown, fields?: string[]): unknown {
+function readPath(record: Record<string, unknown>, path: string): { found: boolean; value: unknown } {
+  if (path in record) return { found: true, value: record[path] }
+  if (!path.includes('.')) return { found: false, value: undefined }
+  let current: unknown = record
+  for (const part of path.split('.')) {
+    if (!current || typeof current !== 'object' || Array.isArray(current) || !(part in (current as Record<string, unknown>))) {
+      return { found: false, value: undefined }
+    }
+    current = (current as Record<string, unknown>)[part]
+  }
+  return { found: true, value: current }
+}
+
+function pickFields(value: unknown, fields?: string[], matchedFields?: Set<string>): unknown {
   if (!fields || !fields.length || !value || typeof value !== 'object' || Array.isArray(value)) return value
   const record = value as Record<string, unknown>
   const out: Record<string, unknown> = {}
   for (const field of fields) {
-    if (field in record) out[field] = record[field]
+    const res = readPath(record, field)
+    if (res.found) {
+      out[field] = res.value
+      matchedFields?.add(field)
+    }
   }
   return out
+}
+
+function maybeParseJsonString(value: unknown): unknown {
+  if (typeof value !== 'string') return value
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return value
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return value
+  }
+}
+
+function segmentTiming(rawBytes: Uint8Array) {
+  let initDataNs: bigint | null = null
+  let firstNonInitNs: bigint | null = null
+  let lastNonInitNs: bigint | null = null
+  let anyFirstNs: bigint | null = null
+  let anyLastNs: bigint | null = null
+  iterateEvents(rawBytes, (_event, service, monoNs) => {
+    if (anyFirstNs === null || monoNs < anyFirstNs) anyFirstNs = monoNs
+    if (anyLastNs === null || monoNs > anyLastNs) anyLastNs = monoNs
+    if (service === 'initData') {
+      if (initDataNs === null) initDataNs = monoNs
+      return
+    }
+    if (firstNonInitNs === null || monoNs < firstNonInitNs) firstNonInitNs = monoNs
+    if (lastNonInitNs === null || monoNs > lastNonInitNs) lastNonInitNs = monoNs
+  })
+  const baseNs = firstNonInitNs ?? anyFirstNs
+  const endNs = lastNonInitNs ?? anyLastNs
+  const durationSeconds = baseNs !== null && endNs !== null && endNs >= baseNs ? Number(endNs - baseNs) / 1e9 : 0
+  const routeOffsetSec =
+    initDataNs !== null && baseNs !== null && baseNs > initDataNs ? Math.round((Number(baseNs - initDataNs) / 1e9) * 1000) / 1000 : 0
+  return { baseNs, durationSeconds: Math.round(durationSeconds * 1000) / 1000, routeOffsetSec }
+}
+
+function relativeSec(monoNs: bigint, baseNs: bigint, service: string): number {
+  if (service === 'initData' || monoNs <= baseNs) return 0
+  return Number(monoNs - baseNs) / 1e9
 }
 
 export function listLogServices(rawBytes: Uint8Array) {
   const counts: Record<string, number> = {}
   let totalEvents = 0
-  let firstNs: bigint | null = null
-  let lastNs: bigint | null = null
-  iterateEvents(rawBytes, (_event, service, monoNs) => {
+  const { durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
+  iterateEvents(rawBytes, (_event, service) => {
     totalEvents++
     counts[service] = (counts[service] ?? 0) + 1
-    if (firstNs === null || monoNs < firstNs) firstNs = monoNs
-    if (lastNs === null || monoNs > lastNs) lastNs = monoNs
   })
-  const durationSeconds = firstNs !== null && lastNs !== null ? Number(lastNs - firstNs) / 1e9 : 0
   return {
     totalEvents,
-    durationSeconds: Math.round(durationSeconds * 1000) / 1000,
+    durationSeconds,
+    routeOffsetSec,
     services: Object.fromEntries(Object.entries(counts).sort(([, a], [, b]) => b - a)),
   }
 }
@@ -168,23 +222,36 @@ export type QueryLogOptions = {
   sampleHz?: number
   fields?: string[]
   limit?: number
+  includeEmpty?: boolean
 }
 
 export function queryLog(rawBytes: Uint8Array, options: QueryLogOptions) {
   const wanted = new Set(options.services)
-  const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 100)))
+  const unknownServices = options.services.filter((s) => !SERVICE_TO_GETTER.has(s))
+  const seenServices = new Set<string>()
+  const matchedFields = new Set<string>()
+  const limit = Math.max(1, Math.min(250, Math.floor(options.limit ?? 50)))
   const minIntervalSec = options.sampleHz && options.sampleHz > 0 ? 1 / options.sampleHz : 0
-  let baseNs: bigint | null = null
+  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
   const lastEmitted = new Map<string, number>()
   const records: { t: number; service: string; valid: boolean; data: unknown }[] = []
   let truncated = false
+  let skippedEmptyCount = 0
 
   iterateEvents(rawBytes, (event, service, monoNs) => {
-    if (baseNs === null) baseNs = monoNs
+    seenServices.add(service)
     if (!wanted.has(service)) return
-    const t = Number(monoNs - baseNs) / 1e9
+    const t = baseNs !== null ? relativeSec(monoNs, baseNs, service) : 0
     if (options.startSec !== undefined && t < options.startSec) return
     if (options.endSec !== undefined && t > options.endSec) return
+    let rawPayload = extractEventPayload(event, service)
+    if (service === 'errorLogMessage' || service === 'logMessage') {
+      rawPayload = maybeParseJsonString(rawPayload)
+    }
+    if (!options.includeEmpty && service === 'onroadEvents' && Array.isArray(rawPayload) && rawPayload.length === 0) {
+      skippedEmptyCount++
+      return
+    }
     if (minIntervalSec > 0) {
       const prev = lastEmitted.get(service)
       if (prev !== undefined && t - prev < minIntervalSec) return
@@ -194,11 +261,25 @@ export function queryLog(rawBytes: Uint8Array, options: QueryLogOptions) {
       truncated = true
       return false
     }
-    const data = pickFields(extractEventPayload(event, service), options.fields)
+    const data = pickFields(rawPayload, options.fields, matchedFields)
     records.push({ t: Math.round(t * 1000) / 1000, service, valid: event.getValid(), data })
   })
 
-  return { count: records.length, truncated, records }
+  const missingServices = options.services.filter((s) => !unknownServices.includes(s) && !seenServices.has(s))
+  const missingFields =
+    options.fields?.length && records.length > 0 ? options.fields.filter((f) => !matchedFields.has(f)) : []
+
+  return {
+    durationSeconds,
+    routeOffsetSec,
+    count: records.length,
+    truncated,
+    ...(skippedEmptyCount > 0 ? { skippedEmptyCount } : {}),
+    ...(unknownServices.length ? { unknownServices } : {}),
+    ...(missingServices.length ? { missingServices } : {}),
+    ...(missingFields.length ? { missingFields } : {}),
+    records,
+  }
 }
 
 export type QueryCanOptions = {
@@ -212,15 +293,14 @@ export type QueryCanOptions = {
 export function queryCan(rawBytes: Uint8Array, options: QueryCanOptions = {}) {
   const wantedAddresses = options.addresses?.length ? new Set(options.addresses) : undefined
   const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 200)))
-  let baseNs: bigint | null = null
+  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
   const frames: { t: number; bus: number; address: number; addressHex: string; dataHex: string; length: number }[] = []
   const addressCounts = new Map<string, number>()
   let truncated = false
 
   iterateEvents(rawBytes, (event, service, monoNs) => {
-    if (baseNs === null) baseNs = monoNs
     if (service !== 'can' && service !== 'sendcan') return
-    const t = Number(monoNs - baseNs) / 1e9
+    const t = baseNs !== null ? relativeSec(monoNs, baseNs, service) : 0
     if (options.startSec !== undefined && t < options.startSec) return
     if (options.endSec !== undefined && t > options.endSec) return
     const list = service === 'can' ? event.getCan() : event.getSendcan()
@@ -250,6 +330,8 @@ export function queryCan(rawBytes: Uint8Array, options: QueryCanOptions = {}) {
   })
 
   return {
+    durationSeconds,
+    routeOffsetSec,
     count: frames.length,
     truncated,
     addressCounts: Object.fromEntries([...addressCounts.entries()].sort(([, a], [, b]) => b - a).slice(0, 100)),
@@ -258,8 +340,7 @@ export function queryCan(rawBytes: Uint8Array, options: QueryCanOptions = {}) {
 }
 
 export function analyzeLogSegment(rawBytes: Uint8Array) {
-  let baseNs: bigint | null = null
-  let lastNs: bigint | null = null
+  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
   let speedMin = Infinity
   let speedMax = -Infinity
   let speedSum = 0
@@ -272,14 +353,12 @@ export function analyzeLogSegment(rawBytes: Uint8Array) {
   let maxMemPct = 0
   const alerts: { t: number; text1: string; text2: string; size?: unknown; status?: unknown }[] = []
   let lastAlertKey = ''
-  const errors: { t: number; service: string; message: string }[] = []
+  const errors: { t: number; service: string; message: unknown }[] = []
   let prevEnabled: boolean | null = null
   const transitions: { t: number; enabled: boolean }[] = []
 
   iterateEvents(rawBytes, (event, service, monoNs) => {
-    if (baseNs === null) baseNs = monoNs
-    lastNs = monoNs
-    const t = Math.round((Number(monoNs - baseNs) / 1e9) * 100) / 100
+    const t = Math.round((baseNs !== null ? relativeSec(monoNs, baseNs, service) : 0) * 100) / 100
 
     if (service === 'carState') {
       const cs = event.getCarState()
@@ -317,18 +396,18 @@ export function analyzeLogSegment(rawBytes: Uint8Array) {
       const cpus = ds.getCpuUsagePercent().toArray()
       for (const c of cpus) if (Number.isFinite(c) && c > maxCpuPct) maxCpuPct = c
     } else if (service === 'errorLogMessage' && errors.length < 30) {
-      errors.push({ t, service, message: event.getErrorLogMessage().slice(0, 500) })
+      errors.push({ t, service, message: maybeParseJsonString(event.getErrorLogMessage().slice(0, 500)) })
     } else if (service === 'logMessage' && errors.length < 30) {
       const raw = event.getLogMessage()
       if (raw.includes('"levelnum":40') || raw.includes('"levelnum":50') || raw.includes('"levelname":"ERROR"') || raw.includes('"levelname":"CRITICAL"')) {
-        errors.push({ t, service, message: raw.slice(0, 500) })
+        errors.push({ t, service, message: maybeParseJsonString(raw.slice(0, 500)) })
       }
     }
   })
 
-  const durationSeconds = baseNs !== null && lastNs !== null ? Math.round((Number(lastNs - baseNs) / 1e9) * 100) / 100 : 0
   return {
-    durationSeconds,
+    durationSeconds: round2(durationSeconds),
+    routeOffsetSec: round2(routeOffsetSec),
     speedMps: speedCount ? { min: round2(speedMin), avg: round2(speedSum / speedCount), max: round2(speedMax) } : null,
     engagedFraction: selfdriveSamples ? round2(engagedSamples / selfdriveSamples) : null,
     engagementTransitions: transitions,

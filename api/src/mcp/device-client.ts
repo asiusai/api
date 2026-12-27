@@ -426,7 +426,9 @@ export class AgentDeviceClient {
     }
     if (body.type === 'event' && body.name === 'liveState' && body.payload && typeof body.payload === 'object') {
       const payload = body.payload as Record<string, unknown>
-      if (payload.full && typeof payload.full === 'object') {
+      if (payload.full === true && payload.changes && typeof payload.changes === 'object') {
+        this.liveState = payload.changes as Record<string, unknown>
+      } else if (payload.full && typeof payload.full === 'object') {
         this.liveState = payload.full as Record<string, unknown>
       } else if (payload.changes && typeof payload.changes === 'object' && this.liveState) {
         this.liveState = mergeDelta(this.liveState, payload.changes as Record<string, unknown>)

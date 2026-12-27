@@ -353,7 +353,40 @@ export function analyzeLogSegment(rawBytes: Uint8Array) {
   let maxMemPct = 0
   const alerts: { t: number; text1: string; text2: string; size?: unknown; status?: unknown }[] = []
   let lastAlertKey = ''
-  const errors: { t: number; service: string; message: unknown }[] = []
+  const errors: { t: number; service: string; message: unknown; count?: number }[] = []
+  const errorIndex = new Map<string, number>()
+  const pushError = (t: number, service: string, raw: string) => {
+    const parsed = maybeParseJsonString(raw)
+    let compact: unknown
+    let dedupeKey: string
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>
+      const ctx = obj.ctx && typeof obj.ctx === 'object' && !Array.isArray(obj.ctx) ? (obj.ctx as Record<string, unknown>) : undefined
+      const daemon = typeof ctx?.daemon === 'string' ? ctx.daemon : typeof obj.name === 'string' ? obj.name : undefined
+      const msgVal = obj.msg ?? obj.message ?? obj.exc_info
+      const msgStr = typeof msgVal === 'string' ? msgVal : msgVal !== undefined ? JSON.stringify(msgVal) : raw
+      const trimmedMsg = msgStr.slice(0, 300)
+      compact = {
+        ...(daemon ? { daemon } : {}),
+        ...(typeof obj.levelname === 'string' ? { level: obj.levelname } : {}),
+        msg: trimmedMsg,
+      }
+      dedupeKey = `${service}|${daemon ?? ''}|${trimmedMsg}`
+    } else {
+      const trimmed = raw.slice(0, 300)
+      compact = trimmed
+      dedupeKey = `${service}|${trimmed}`
+    }
+    const existing = errorIndex.get(dedupeKey)
+    if (existing !== undefined) {
+      errors[existing].count = (errors[existing].count ?? 1) + 1
+      return
+    }
+    if (errors.length < 30) {
+      errorIndex.set(dedupeKey, errors.length)
+      errors.push({ t, service, message: compact })
+    }
+  }
   let prevEnabled: boolean | null = null
   const transitions: { t: number; enabled: boolean }[] = []
 
@@ -395,12 +428,12 @@ export function analyzeLogSegment(rawBytes: Uint8Array) {
       if (Number.isFinite(mem) && mem > maxMemPct) maxMemPct = mem
       const cpus = ds.getCpuUsagePercent().toArray()
       for (const c of cpus) if (Number.isFinite(c) && c > maxCpuPct) maxCpuPct = c
-    } else if (service === 'errorLogMessage' && errors.length < 30) {
-      errors.push({ t, service, message: maybeParseJsonString(event.getErrorLogMessage().slice(0, 500)) })
-    } else if (service === 'logMessage' && errors.length < 30) {
+    } else if (service === 'errorLogMessage') {
+      pushError(t, service, event.getErrorLogMessage())
+    } else if (service === 'logMessage') {
       const raw = event.getLogMessage()
       if (raw.includes('"levelnum":40') || raw.includes('"levelnum":50') || raw.includes('"levelname":"ERROR"') || raw.includes('"levelname":"CRITICAL"')) {
-        errors.push({ t, service, message: maybeParseJsonString(raw.slice(0, 500)) })
+        pushError(t, service, raw)
       }
     }
   })

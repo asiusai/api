@@ -56,6 +56,9 @@ flowchart LR
 | `GET /v1/gnss/ubx-mga-gps-eph` | Current GPS ephemerides as 76-byte UBX-MGA-GPS-EPH messages (`application/vnd.u-blox.ubx`), from public [BKG](https://igs.bkg.bund.de/) data. Needs no signature. |
 | `GET /v1/nav/locate` | Coarse network position (about 1 km). Needs no signature. |
 | `GET /v1/nav/search`, `/v1/nav/places/{id}`, `/v1/nav/directions`, `/v1/nav/tiles/{z}/{x}/{y}.pbf` | Authenticated Asius navigation search, routing, and street vector tiles. Needs a registered device signature and counts toward daily quotas. |
+| `GET /.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | OAuth 2.1 metadata for remote MCP clients (CIMD and DCR supported). |
+| `POST /oauth/register`, `GET /oauth/authorize`, `POST /oauth/token` | OAuth 2.1 authorization bridge redirecting to `app.asius.ai/authorize`. Issues self-contained Bearer tokens carrying the agent's own 64-byte Asius seed. |
+| `POST /mcp` | Streamable HTTP MCP endpoint for authorized AI agents (device state, settings/params, files, structured shell commands, routes, and Cap'n Proto log/CAN parsing). |
 
 ### Storage
 

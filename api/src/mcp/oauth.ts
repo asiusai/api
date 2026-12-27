@@ -1,0 +1,482 @@
+import type { DurableObjectNamespace } from '@cloudflare/workers-types'
+import { z } from 'zod'
+import { fromBase64Url, toBase64Url } from '../../../auth/crypto.ts'
+import { ROOT_BYTES } from '../../../auth/pqc.ts'
+import { Address } from '../../../schema/address.ts'
+import type { RateLimiter } from '../ip-limit.ts'
+import { decodeRefreshToken, encodeAgentToken, encodeRefreshToken } from './token.ts'
+
+export type OAuthEnv = {
+  OAUTH: DurableObjectNamespace
+  MCP_LIMITER?: RateLimiter
+  APP_ORIGIN?: string
+}
+
+const DEFAULT_APP_ORIGIN = 'https://app.asius.ai'
+const AUTH_REQUEST_TTL_MS = 5 * 60_000
+const AUTH_CODE_TTL_MS = 60_000
+const DCR_CLIENT_TTL_MS = 30 * 86_400_000
+const ACCESS_TOKEN_TTL_SECONDS = 3600
+
+// Standard public redirect URIs used by major web MCP hosts when connecting without DCR.
+const KNOWN_PUBLIC_REDIRECT_HOSTS = new Set([
+  'vertexaisearch.cloud.google.com',
+  'claude.ai',
+  'chatgpt.com',
+  'chat.openai.com',
+  'gemini.google.com',
+])
+
+type PendingAuthRequest = {
+  clientId: string
+  clientName: string
+  redirectUri: string
+  state?: string
+  codeChallenge: string
+  resource?: string
+  scope: string
+  createdAt: number
+  expiresAt: number
+  completed?: boolean
+  redirectUrl?: string
+}
+
+type AuthCodeRecord = {
+  seed: string
+  device: string
+  storageHost?: string
+  apiHost?: string
+  clientId: string
+  redirectUri: string
+  codeChallenge: string
+  resource?: string
+  scope: string
+}
+
+type DcrClient = {
+  clientId: string
+  clientName: string
+  redirectUris: string[]
+}
+
+const encoder = new TextEncoder()
+
+function randomHex(bytes: number): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function sha256Base64Url(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(text))
+  return toBase64Url(new Uint8Array(digest))
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
+}
+
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase()
+  if (isLoopbackHost(lower) || lower.endsWith('.local') || lower.endsWith('.internal')) return true
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(lower)) {
+    const [a, b] = lower.split('.').map(Number)
+    if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return true
+  }
+  if (lower.includes(':')) return true
+  return false
+}
+
+function isValidRedirectUri(raw: string): boolean {
+  try {
+    const url = new URL(raw)
+    if (url.hash || url.username || url.password) return false
+    if (url.protocol === 'https:') return true
+    return url.protocol === 'http:' && isLoopbackHost(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+function oauthError(status: number, error: string, description: string): Response {
+  return Response.json({ error, error_description: description }, { status, headers: { 'cache-control': 'no-store' } })
+}
+
+function storeStub(env: OAuthEnv, shard: string) {
+  return env.OAUTH.get(env.OAUTH.idFromName(shard))
+}
+
+async function storeGet<T>(env: OAuthEnv, shard: string, key: string): Promise<T | undefined> {
+  const response = (await storeStub(env, shard).fetch(`https://oauth/get?key=${encodeURIComponent(key)}`)) as unknown as Response
+  if (!response.ok) return undefined
+  const body = (await response.json()) as { found: boolean; value?: T }
+  return body.found ? body.value : undefined
+}
+
+async function storeConsume<T>(env: OAuthEnv, shard: string, key: string): Promise<T | undefined> {
+  const response = (await storeStub(env, shard).fetch(`https://oauth/consume?key=${encodeURIComponent(key)}`, { method: 'POST' })) as unknown as Response
+  if (!response.ok) return undefined
+  const body = (await response.json()) as { found: boolean; value?: T }
+  return body.found ? body.value : undefined
+}
+
+async function storePut(env: OAuthEnv, shard: string, key: string, value: unknown, ttlMs: number, ifAbsent = false): Promise<boolean> {
+  const response = (await storeStub(env, shard).fetch(`https://oauth/put?key=${encodeURIComponent(key)}`, {
+    method: 'POST',
+    body: JSON.stringify({ value, ttlMs, ifAbsent }),
+  })) as unknown as Response
+  if (!response.ok) return false
+  const body = (await response.json()) as { stored?: boolean }
+  return body.stored === true
+}
+
+function originOf(request: Request): string {
+  const url = new URL(request.url)
+  return `${url.protocol}//${url.host}`
+}
+
+function friendlyHostName(uri: string): string {
+  try {
+    const host = new URL(uri).hostname.toLowerCase()
+    if (host === 'claude.ai') return 'Claude'
+    if (host === 'chatgpt.com' || host === 'chat.openai.com') return 'ChatGPT'
+    if (host === 'vertexaisearch.cloud.google.com' || host === 'gemini.google.com') return 'Gemini'
+    return host
+  } catch {
+    return 'AI agent'
+  }
+}
+
+async function fetchCimdClient(clientId: string): Promise<DcrClient | undefined> {
+  let url: URL
+  try {
+    url = new URL(clientId)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash || isPrivateOrBlockedHost(url.hostname)) return undefined
+  if (!url.pathname || url.pathname === '/') return undefined
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 5000)
+  try {
+    const response = await fetch(url.toString(), {
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      signal: controller.signal,
+    })
+    if (!response.ok) return undefined
+    const text = await response.text()
+    if (text.length > 16 * 1024) return undefined
+    const parsed = z
+      .object({
+        client_id: z.string(),
+        client_name: z.string().min(1).max(120).optional(),
+        redirect_uris: z.array(z.string().max(1024)).min(1).max(32),
+      })
+      .safeParse(JSON.parse(text))
+    if (!parsed.success || parsed.data.client_id !== clientId) return undefined
+    return {
+      clientId,
+      clientName: parsed.data.client_name ?? url.hostname,
+      redirectUris: parsed.data.redirect_uris.filter(isValidRedirectUri),
+    }
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function resolveClient(env: OAuthEnv, clientId: string, redirectUri: string): Promise<{ clientId: string; clientName: string } | undefined> {
+  if (!isValidRedirectUri(redirectUri)) return undefined
+  if (clientId.startsWith('https://')) {
+    const cimd = await fetchCimdClient(clientId)
+    if (!cimd || !cimd.redirectUris.includes(redirectUri)) return undefined
+    return { clientId: cimd.clientId, clientName: cimd.clientName }
+  }
+  if (clientId.startsWith('dcr_')) {
+    const dcr = await storeGet<DcrClient>(env, 'dcr', `dcr:${clientId}`)
+    if (!dcr || !dcr.redirectUris.includes(redirectUri)) return undefined
+    return { clientId: dcr.clientId, clientName: dcr.clientName }
+  }
+  const parsed = new URL(redirectUri)
+  if (isLoopbackHost(parsed.hostname) || KNOWN_PUBLIC_REDIRECT_HOSTS.has(parsed.hostname.toLowerCase())) {
+    return { clientId, clientName: friendlyHostName(redirectUri) }
+  }
+  return undefined
+}
+
+export function protectedResourceMetadata(request: Request): Response {
+  const origin = originOf(request)
+  return Response.json(
+    {
+      resource: `${origin}/mcp`,
+      authorization_servers: [origin],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['storage', 'read', 'write'],
+    },
+    { headers: { 'cache-control': 'public, max-age=300' } },
+  )
+}
+
+export function authorizationServerMetadata(request: Request): Response {
+  const origin = originOf(request)
+  return Response.json(
+    {
+      issuer: origin,
+      authorization_endpoint: `${origin}/oauth/authorize`,
+      token_endpoint: `${origin}/oauth/token`,
+      registration_endpoint: `${origin}/oauth/register`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none'],
+      scopes_supported: ['storage', 'read', 'write'],
+      client_id_metadata_document_supported: true,
+    },
+    { headers: { 'cache-control': 'public, max-age=300' } },
+  )
+}
+
+const DcrRequest = z.object({
+  client_name: z.string().trim().min(1).max(120).optional(),
+  redirect_uris: z.array(z.string().max(1024)).min(1).max(16),
+  grant_types: z.array(z.string()).optional(),
+  response_types: z.array(z.string()).optional(),
+  token_endpoint_auth_method: z.string().optional(),
+})
+
+export async function handleRegister(request: Request, env: OAuthEnv): Promise<Response> {
+  if (request.method !== 'POST') return oauthError(405, 'invalid_request', 'Use POST')
+  let body: unknown
+  try {
+    body = await request.json()
+  } catch {
+    return oauthError(400, 'invalid_client_metadata', 'Invalid JSON body')
+  }
+  const parsed = DcrRequest.safeParse(body)
+  if (!parsed.success) return oauthError(400, 'invalid_client_metadata', 'Invalid client registration fields')
+  if (parsed.data.redirect_uris.some((uri) => !isValidRedirectUri(uri))) {
+    return oauthError(400, 'invalid_redirect_uri', 'Redirect URIs must use https or loopback http')
+  }
+  const clientId = `dcr_${randomHex(16)}`
+  const clientName = parsed.data.client_name ?? friendlyHostName(parsed.data.redirect_uris[0])
+  const record: DcrClient = { clientId, clientName, redirectUris: parsed.data.redirect_uris }
+  await storePut(env, 'dcr', `dcr:${clientId}`, record, DCR_CLIENT_TTL_MS)
+  return Response.json(
+    {
+      client_id: clientId,
+      client_name: clientName,
+      redirect_uris: record.redirectUris,
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    },
+    { status: 201, headers: { 'cache-control': 'no-store' } },
+  )
+}
+
+export async function handleAuthorize(request: Request, env: OAuthEnv): Promise<Response> {
+  if (request.method !== 'GET') return oauthError(405, 'invalid_request', 'Use GET')
+  const url = new URL(request.url)
+  const responseType = url.searchParams.get('response_type')
+  const clientId = url.searchParams.get('client_id') ?? ''
+  const redirectUri = url.searchParams.get('redirect_uri') ?? ''
+  const codeChallenge = url.searchParams.get('code_challenge') ?? ''
+  const codeChallengeMethod = url.searchParams.get('code_challenge_method') ?? ''
+  const state = url.searchParams.get('state') ?? undefined
+  const resource = url.searchParams.get('resource') ?? undefined
+  const scope = (url.searchParams.get('scope') ?? 'storage read write').trim() || 'storage read write'
+
+  if (responseType !== 'code') return oauthError(400, 'unsupported_response_type', 'Only response_type=code is supported')
+  if (!clientId || clientId.length > 512) return oauthError(400, 'invalid_request', 'Missing or invalid client_id')
+  if (!codeChallenge || codeChallenge.length < 43 || codeChallenge.length > 128 || codeChallengeMethod !== 'S256') {
+    return oauthError(400, 'invalid_request', 'PKCE with code_challenge_method=S256 is required')
+  }
+  const client = await resolveClient(env, clientId, redirectUri)
+  if (!client) return oauthError(400, 'invalid_client', 'Client or redirect_uri could not be verified')
+
+  const reqId = randomHex(24)
+  const now = Date.now()
+  const pending: PendingAuthRequest = {
+    clientId: client.clientId,
+    clientName: client.clientName,
+    redirectUri,
+    state,
+    codeChallenge,
+    resource,
+    scope,
+    createdAt: now,
+    expiresAt: now + AUTH_REQUEST_TTL_MS,
+  }
+  await storePut(env, `req:${reqId}`, 'req', pending, AUTH_REQUEST_TTL_MS, true)
+
+  const appOrigin = (env.APP_ORIGIN || DEFAULT_APP_ORIGIN).replace(/\/$/, '')
+  const apiOrigin = originOf(request)
+  const target = new URL('/authorize', appOrigin)
+  target.searchParams.set('request', reqId)
+  if (apiOrigin !== 'https://api.asius.ai') target.searchParams.set('api', apiOrigin)
+  return new Response(null, { status: 302, headers: { location: target.toString(), 'cache-control': 'no-store' } })
+}
+
+export async function handleRequestInfo(request: Request, env: OAuthEnv): Promise<Response> {
+  if (request.method !== 'GET') return oauthError(405, 'invalid_request', 'Use GET')
+  const reqId = new URL(request.url).searchParams.get('request') ?? ''
+  if (!/^[a-f0-9]{48}$/.test(reqId)) return oauthError(400, 'invalid_request', 'Invalid request id')
+  const pending = await storeGet<PendingAuthRequest>(env, `req:${reqId}`, 'req')
+  if (!pending) return oauthError(404, 'invalid_request', 'Authorization request expired or not found')
+  return Response.json(
+    {
+      clientName: pending.clientName,
+      clientId: pending.clientId,
+      redirectHost: new URL(pending.redirectUri).host,
+      scope: pending.scope,
+      expiresAt: pending.expiresAt,
+      completed: !!pending.completed,
+    },
+    { headers: { 'cache-control': 'no-store' } },
+  )
+}
+
+const CompleteBody = z
+  .object({
+    request: z.string().regex(/^[a-f0-9]{48}$/),
+    seed: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
+    device: Address,
+    storageHost: z.string().max(256).optional(),
+    apiHost: z.string().max(256).optional(),
+  })
+  .strict()
+
+export async function handleComplete(request: Request, env: OAuthEnv): Promise<Response> {
+  if (request.method !== 'POST') return oauthError(405, 'invalid_request', 'Use POST')
+  let json: unknown
+  try {
+    json = await request.json()
+  } catch {
+    return oauthError(400, 'invalid_request', 'Invalid JSON body')
+  }
+  const parsed = CompleteBody.safeParse(json)
+  if (!parsed.success) return oauthError(400, 'invalid_request', 'Invalid authorization completion payload')
+  if (fromBase64Url(parsed.data.seed).length !== ROOT_BYTES) return oauthError(400, 'invalid_request', 'Invalid agent seed')
+
+  const pending = await storeGet<PendingAuthRequest>(env, `req:${parsed.data.request}`, 'req')
+  if (!pending || pending.completed) return oauthError(404, 'invalid_request', 'Authorization request expired or already completed')
+
+  const code = randomHex(24)
+  const codeHash = await sha256Base64Url(code)
+  const record: AuthCodeRecord = {
+    seed: parsed.data.seed,
+    device: parsed.data.device,
+    storageHost: parsed.data.storageHost,
+    apiHost: parsed.data.apiHost,
+    clientId: pending.clientId,
+    redirectUri: pending.redirectUri,
+    codeChallenge: pending.codeChallenge,
+    resource: pending.resource,
+    scope: pending.scope,
+  }
+  await storePut(env, `code:${codeHash}`, 'code', record, AUTH_CODE_TTL_MS, true)
+
+  const redirect = new URL(pending.redirectUri)
+  redirect.searchParams.set('code', code)
+  if (pending.state !== undefined) redirect.searchParams.set('state', pending.state)
+  const redirectUrl = redirect.toString()
+
+  // Keep the redirect URL briefly so a separate browser waiting on QR approval can finish redirecting.
+  await storePut(env, `req:${parsed.data.request}`, 'req', { ...pending, completed: true, redirectUrl }, AUTH_CODE_TTL_MS)
+  return Response.json({ redirectUrl }, { headers: { 'cache-control': 'no-store' } })
+}
+
+export async function handleStatus(request: Request, env: OAuthEnv): Promise<Response> {
+  if (request.method !== 'GET') return oauthError(405, 'invalid_request', 'Use GET')
+  const reqId = new URL(request.url).searchParams.get('request') ?? ''
+  if (!/^[a-f0-9]{48}$/.test(reqId)) return oauthError(400, 'invalid_request', 'Invalid request id')
+  const pending = await storeGet<PendingAuthRequest>(env, `req:${reqId}`, 'req')
+  if (!pending) return Response.json({ status: 'expired' }, { headers: { 'cache-control': 'no-store' } })
+  if (pending.completed && pending.redirectUrl) {
+    const consumed = await storeConsume<PendingAuthRequest>(env, `req:${reqId}`, 'req')
+    if (consumed?.redirectUrl) return Response.json({ status: 'completed', redirectUrl: consumed.redirectUrl }, { headers: { 'cache-control': 'no-store' } })
+  }
+  return Response.json({ status: 'pending' }, { headers: { 'cache-control': 'no-store' } })
+}
+
+async function parseTokenBody(request: Request): Promise<Record<string, string>> {
+  const contentType = (request.headers.get('content-type') ?? '').toLowerCase()
+  if (contentType.includes('application/json')) {
+    const body = (await request.json()) as Record<string, unknown>
+    return Object.fromEntries(Object.entries(body).filter(([, v]) => typeof v === 'string')) as Record<string, string>
+  }
+  const params = new URLSearchParams(await request.text())
+  return Object.fromEntries(params.entries())
+}
+
+export async function handleToken(request: Request, env: OAuthEnv): Promise<Response> {
+  if (request.method !== 'POST') return oauthError(405, 'invalid_request', 'Use POST')
+  let params: Record<string, string>
+  try {
+    params = await parseTokenBody(request)
+  } catch {
+    return oauthError(400, 'invalid_request', 'Invalid token request body')
+  }
+  const grantType = params.grant_type
+
+  if (grantType === 'authorization_code') {
+    const code = params.code ?? ''
+    const verifier = params.code_verifier ?? ''
+    const redirectUri = params.redirect_uri ?? ''
+    const clientId = params.client_id ?? ''
+    if (!/^[a-f0-9]{48}$/.test(code) || !verifier) return oauthError(400, 'invalid_grant', 'Missing code or code_verifier')
+
+    const codeHash = await sha256Base64Url(code)
+    const record = await storeConsume<AuthCodeRecord>(env, `code:${codeHash}`, 'code')
+    if (!record) return oauthError(400, 'invalid_grant', 'Authorization code expired or already used')
+    if (clientId && clientId !== record.clientId) return oauthError(400, 'invalid_grant', 'client_id mismatch')
+    if (redirectUri && redirectUri !== record.redirectUri) return oauthError(400, 'invalid_grant', 'redirect_uri mismatch')
+    const expectedChallenge = await sha256Base64Url(verifier)
+    if (!timingSafeEqual(expectedChallenge, record.codeChallenge)) return oauthError(400, 'invalid_grant', 'Invalid PKCE code_verifier')
+
+    const tokenInput = {
+      seed: record.seed,
+      device: record.device,
+      apiHost: record.apiHost,
+      storageHost: record.storageHost,
+      clientId: record.clientId,
+    }
+    return Response.json(
+      {
+        access_token: encodeAgentToken(tokenInput),
+        token_type: 'Bearer',
+        expires_in: ACCESS_TOKEN_TTL_SECONDS,
+        refresh_token: encodeRefreshToken(tokenInput),
+        scope: record.scope,
+      },
+      { headers: { 'cache-control': 'no-store' } },
+    )
+  }
+
+  if (grantType === 'refresh_token') {
+    const refresh = params.refresh_token ?? ''
+    const decoded = decodeRefreshToken(refresh)
+    if (!decoded) return oauthError(400, 'invalid_grant', 'Invalid refresh token')
+    if (params.client_id && decoded.clientId && params.client_id !== decoded.clientId) {
+      return oauthError(400, 'invalid_grant', 'client_id mismatch')
+    }
+    return Response.json(
+      {
+        access_token: encodeAgentToken(decoded),
+        token_type: 'Bearer',
+        expires_in: ACCESS_TOKEN_TTL_SECONDS,
+        refresh_token: encodeRefreshToken(decoded),
+      },
+      { headers: { 'cache-control': 'no-store' } },
+    )
+  }
+
+  return oauthError(400, 'unsupported_grant_type', 'Use authorization_code or refresh_token')
+}

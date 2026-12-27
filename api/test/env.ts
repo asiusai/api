@@ -1,6 +1,7 @@
 import type { DurableObjectNamespace, DurableObjectState, WebSocket as Socket } from '@cloudflare/workers-types'
 import { DeviceRegistry } from '../src/registration.ts'
 import { Peer } from '../src/relay.ts'
+import { OAuthStore } from '../src/mcp/oauth-store.ts'
 import { RequestNonces } from '../../auth/replay.ts'
 import type { Env } from '../src/env.ts'
 import { REGISTRATION_TERMS, registryFetch } from '../../auth/registration.ts'
@@ -68,6 +69,7 @@ export function testEnv(overrides: Partial<Env> = {}) {
     REGISTRATION_LIMITER: allow,
     STORAGE_HOME_LIMITER: allow,
     DEVICE_READ_LIMITER: allow,
+    MCP_LIMITER: allow,
     CONNECTION_LIMITER: allow,
     HANDOFF_LIMITER: allow,
     DEVICE_SEARCH_LIMITER: allow,
@@ -91,8 +93,9 @@ export function testEnv(overrides: Partial<Env> = {}) {
   const registry = memoryNamespace((state) => new DeviceRegistry(state, env))
   const nonces = memoryNamespace((state) => new RequestNonces(state))
   const peers = memoryNamespace((state) => new Peer(state))
-  Object.assign(env, { REGISTRY: registry, NONCES: nonces, PEERS: peers })
-  return { env, registry, nonces, peers }
+  const oauth = memoryNamespace((state) => new OAuthStore(state))
+  Object.assign(env, { REGISTRY: registry, NONCES: nonces, PEERS: peers, OAUTH: oauth })
+  return { env, registry, nonces, peers, oauth }
 }
 
 /** Register a device in the registry directly, for tests of other routes. Registration tests use the HTTP route. */

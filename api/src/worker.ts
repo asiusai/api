@@ -20,6 +20,17 @@ import {
 } from '../../schema/api.ts'
 import { ASIUS_SIGNATURE_SECURITY, errorResponses, jsonContent, registerAsiusSecurity, registerRoute } from '../../schema/openapi.ts'
 import type { Env } from './env.ts'
+import {
+  authorizationServerMetadata,
+  handleAuthorize,
+  handleComplete,
+  handleRegister,
+  handleRequestInfo,
+  handleStatus,
+  handleToken,
+  protectedResourceMetadata,
+} from './mcp/oauth.ts'
+import { mcpRequest } from './mcp/server.ts'
 import { deviceRequest } from './registration.ts'
 import { relayRequest } from './relay.ts'
 import { navigationRequest } from './routes/navigation.ts'
@@ -28,13 +39,14 @@ import { turnRequest } from './routes/turn.ts'
 export { Peer } from './relay.ts'
 export { DeviceRegistry } from './registration.ts'
 export { RequestNonces } from '../../auth/replay.ts'
+export { OAuthStore } from './mcp/oauth-store.ts'
 
-// No cookies: any origin may call, without credentials. Each protected route checks a request signature.
+// No cookies: any origin may call, without credentials. Each protected route checks a signature or Bearer token.
 const CORS = {
   'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, PUT, OPTIONS',
-  'access-control-allow-headers': 'authorization, content-type, asius-turnstile-token',
-  'access-control-expose-headers': 'retry-after, x-request-id',
+  'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  'access-control-allow-headers': 'authorization, content-type, asius-turnstile-token, mcp-session-id, mcp-protocol-version',
+  'access-control-expose-headers': 'retry-after, x-request-id, mcp-session-id, www-authenticate',
   'access-control-max-age': '86400',
 }
 
@@ -307,6 +319,19 @@ export function createApiApp() {
   registerRoute(app, navTilesRoute, handleNav, '/v1/nav/tiles/:z/:x/:tile')
   registerRoute(app, relayRoomRoute, handleRelay)
   registerRoute(app, relayHandoffRoute, handleRelay)
+
+  // MCP OAuth 2.1 discovery, authorization bridge, and Streamable HTTP endpoint.
+  app.get('/.well-known/oauth-protected-resource', (c) => protectedResourceMetadata(c.req.raw))
+  app.get('/.well-known/oauth-protected-resource/mcp', (c) => protectedResourceMetadata(c.req.raw))
+  app.get('/.well-known/oauth-authorization-server', (c) => authorizationServerMetadata(c.req.raw))
+  app.get('/.well-known/openid-configuration', (c) => authorizationServerMetadata(c.req.raw))
+  app.all('/oauth/register', (c) => handleRegister(c.req.raw, c.env))
+  app.all('/oauth/authorize', (c) => handleAuthorize(c.req.raw, c.env))
+  app.all('/oauth/request', (c) => handleRequestInfo(c.req.raw, c.env))
+  app.all('/oauth/complete', (c) => handleComplete(c.req.raw, c.env))
+  app.all('/oauth/status', (c) => handleStatus(c.req.raw, c.env))
+  app.all('/oauth/token', (c) => handleToken(c.req.raw, c.env))
+  app.all('/mcp', (c) => mcpRequest(c.req.raw, c.env))
 
   // Preserve exact 405 / 400 error codes on wrong methods or malformed subpaths.
   // Register the more specific relay subpath before `/v1/devices/*`.

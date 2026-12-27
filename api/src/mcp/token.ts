@@ -1,0 +1,114 @@
+import { z } from 'zod'
+import { fromBase64Url, toBase64Url } from '../../../auth/crypto.ts'
+import { identityFromPublic, ml_dsa65, recordingKeyFromRoot, ROOT_BYTES, signingKeyFromRoot } from '../../../auth/pqc.ts'
+import { Address } from '../../../schema/address.ts'
+import { canonicalJSON } from '../../../schema/request-proof.ts'
+
+export const ACCESS_TOKEN_PREFIX = 'asius_mcp_v1.'
+export const REFRESH_TOKEN_PREFIX = 'asius_mcpr_v1.'
+
+const SafeOrigin = z
+  .string()
+  .max(256)
+  .refine((value) => {
+    try {
+      const url = new URL(value)
+      return (url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) && !url.username && !url.password && (url.pathname === '/' || url.pathname === '') && !url.search && !url.hash
+    } catch {
+      return false
+    }
+  }, 'Invalid origin')
+  .transform((value) => value.replace(/\/$/, ''))
+
+const TokenPayload = z
+  .object({
+    v: z.literal(1),
+    s: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
+    d: Address,
+    a: SafeOrigin.optional(),
+    t: SafeOrigin.optional(),
+    c: z.string().min(1).max(512).optional(),
+  })
+  .strict()
+
+export type AgentTokenPayload = {
+  seed: string
+  device: string
+  apiHost?: string
+  storageHost?: string
+  clientId?: string
+}
+
+export type AgentIdentity = {
+  publicKey: string
+  signingPublicKey: string
+  signingKey: Uint8Array
+  storagePublicKey: string
+  storageKey: Uint8Array
+}
+
+function encodeWithPrefix(prefix: string, input: AgentTokenPayload): string {
+  const seedBytes = fromBase64Url(input.seed)
+  if (seedBytes.length !== ROOT_BYTES) throw new Error('Agent seed must be 64 bytes')
+  const payload = TokenPayload.parse({
+    v: 1,
+    s: input.seed,
+    d: input.device,
+    ...(input.apiHost ? { a: input.apiHost } : {}),
+    ...(input.storageHost ? { t: input.storageHost } : {}),
+    ...(input.clientId ? { c: input.clientId } : {}),
+  })
+  return prefix + toBase64Url(canonicalJSON(payload))
+}
+
+function decodeWithPrefix(prefix: string, token: string): AgentTokenPayload | undefined {
+  if (!token.startsWith(prefix) || token.length > 2048) return undefined
+  try {
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(fromBase64Url(token.slice(prefix.length)))
+    const parsed = TokenPayload.safeParse(JSON.parse(raw))
+    if (!parsed.success) return undefined
+    const seedBytes = fromBase64Url(parsed.data.s)
+    if (seedBytes.length !== ROOT_BYTES) return undefined
+    return {
+      seed: parsed.data.s,
+      device: parsed.data.d,
+      ...(parsed.data.a ? { apiHost: parsed.data.a } : {}),
+      ...(parsed.data.t ? { storageHost: parsed.data.t } : {}),
+      ...(parsed.data.c ? { clientId: parsed.data.c } : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export const encodeAgentToken = (input: AgentTokenPayload) => encodeWithPrefix(ACCESS_TOKEN_PREFIX, input)
+export const decodeAgentToken = (token: string) => decodeWithPrefix(ACCESS_TOKEN_PREFIX, token)
+export const encodeRefreshToken = (input: AgentTokenPayload) => encodeWithPrefix(REFRESH_TOKEN_PREFIX, input)
+export const decodeRefreshToken = (token: string) => decodeWithPrefix(REFRESH_TOKEN_PREFIX, token)
+
+export function deriveAgentIdentity(seedBase64Url: string): AgentIdentity {
+  const root = fromBase64Url(seedBase64Url)
+  if (root.length !== ROOT_BYTES) throw new Error('Agent seed must be 64 bytes')
+  try {
+    const signing = signingKeyFromRoot(root)
+    const recording = recordingKeyFromRoot(root)
+    return {
+      publicKey: identityFromPublic(signing.publicKey),
+      signingPublicKey: toBase64Url(signing.publicKey),
+      signingKey: signing.secretKey,
+      storagePublicKey: toBase64Url(recording.publicKey),
+      storageKey: recording.secretKey,
+    }
+  } finally {
+    root.fill(0)
+  }
+}
+
+export function signAgentMessage(identity: AgentIdentity, data: Uint8Array): Uint8Array {
+  return ml_dsa65.sign(data, identity.signingKey)
+}
+
+export function wipeAgentIdentity(identity: AgentIdentity): void {
+  identity.signingKey.fill(0)
+  identity.storageKey.fill(0)
+}

@@ -6,6 +6,9 @@ import type { RelayEnv } from './relay.ts'
 export type Env = RegistrationEnv &
   RelayEnv & {
     NONCES: DurableObjectNamespace
+    OAUTH: DurableObjectNamespace
+    MCP_LIMITER: RateLimiter
+    APP_ORIGIN?: string
     MAPBOX_API_TOKEN: SecretsStoreSecret
     DEVICE_SEARCH_LIMITER: RateLimiter
     DEVICE_DIRECTIONS_LIMITER: RateLimiter

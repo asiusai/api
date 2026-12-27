@@ -1,0 +1,270 @@
+import { fromBase64Url, toBase64Url } from '../../../auth/crypto.ts'
+import { xwing } from '../../../auth/pqc.ts'
+import { registryFetch } from '../../../auth/registration.ts'
+import { signRequest } from '../../../schema/request-proof.ts'
+import {
+  AccessDocument,
+  DATA_ENCRYPTION_MAGIC,
+  DownloadUrls,
+  EncryptedObjectHeader,
+  NO_ENCRYPTION,
+  Recording,
+  RecordingFileList,
+  RecordingList,
+  RecordingSummary,
+  STORAGE_PROTOCOL,
+  type WrappedAccessKey,
+} from '../../../schema/storage.ts'
+import { canonicalJSON, decodeEncryptedObject, verifyAccessDocument } from '../../../storage/src/crypto.ts'
+import type { DurableObjectNamespace } from '@cloudflare/workers-types'
+import { signAgentMessage, type AgentIdentity } from './token.ts'
+
+const DEFAULT_STORAGE_ORIGIN = 'https://storage.asius.ai'
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder('utf-8', { fatal: true })
+
+const arrayBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+
+export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+
+async function unwrapGrant(grant: WrappedAccessKey, owner: string, identity: AgentIdentity): Promise<Uint8Array> {
+  if (grant.v !== STORAGE_PROTOCOL || grant.to !== identity.publicKey || grant.from !== owner || grant.alg !== 'XWING-HKDF-SHA384-A256GCM') {
+    throw new Error('Invalid storage grant')
+  }
+  const { ciphertext, ...header } = grant
+  const iv = fromBase64Url(grant.iv)
+  const encrypted = fromBase64Url(ciphertext)
+  if (iv.length !== 12 || encrypted.length !== 48) throw new Error('Invalid storage grant')
+  const shared = xwing.decapsulate(fromBase64Url(grant.kem), identity.storageKey)
+  try {
+    const hkdfKey = await crypto.subtle.importKey('raw', arrayBuffer(shared), 'HKDF', false, ['deriveKey'])
+    const wrapKey = await crypto.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-384',
+        salt: textEncoder.encode(`asius-data-access-xwing-v1:${owner}:${grant.keyId}`),
+        info: textEncoder.encode(`${grant.from}:${grant.to}`),
+      },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt'],
+    )
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: arrayBuffer(iv), additionalData: textEncoder.encode(canonicalJSON({ ...header, owner })) },
+      wrapKey,
+      arrayBuffer(encrypted),
+    )
+    if (plain.byteLength !== 32) throw new Error('Invalid folder key length')
+    return new Uint8Array(plain)
+  } finally {
+    shared.fill(0)
+  }
+}
+
+async function decryptObject(bytes: Uint8Array, expectedOwner: string, expectedPath: string, folderKeyFor: (keyId: string) => Promise<Uint8Array>): Promise<Uint8Array> {
+  const { header, ciphertext } = decodeEncryptedObject(bytes)
+  const parsed = EncryptedObjectHeader.parse(header)
+  if (parsed.owner !== expectedOwner || parsed.path !== expectedPath) throw new Error('Encrypted object path or owner mismatch')
+  const folderKey = await folderKeyFor(parsed.keyId)
+  const hkdfKey = await crypto.subtle.importKey('raw', arrayBuffer(folderKey), 'HKDF', false, ['deriveKey'])
+  const objectKey = await crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: textEncoder.encode(`asius-data-object-v1:${parsed.owner}:${parsed.keyId}`),
+      info: textEncoder.encode(parsed.path),
+    },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt'],
+  )
+  const plain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: arrayBuffer(fromBase64Url(parsed.iv)), additionalData: textEncoder.encode(canonicalJSON(parsed)) },
+    objectKey,
+    arrayBuffer(ciphertext),
+  )
+  if (plain.byteLength !== parsed.plaintextLength) throw new Error('Decrypted object length mismatch')
+  return new Uint8Array(plain)
+}
+
+export async function resolveStorageOrigin(device: string, registry: DurableObjectNamespace | undefined, override?: string): Promise<string> {
+  if (override) return override.replace(/\/$/, '')
+  if (registry) {
+    try {
+      const response = (await registryFetch(registry, 'storage', device)) as unknown as Response
+      if (response.ok) {
+        const body = (await response.json()) as { storage?: string }
+        if (body.storage) return body.storage.replace(/\/$/, '')
+        if (body.storage === '') throw new Error('Storage is disabled for this device')
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('Storage is disabled')) throw error
+    }
+  }
+  return DEFAULT_STORAGE_ORIGIN
+}
+
+export class AgentStorageClient {
+  private accessPromise?: Promise<AccessDocument>
+  private folderKeys = new Map<string, Uint8Array>()
+
+  constructor(
+    readonly baseUrl: string,
+    readonly owner: string,
+    private readonly identity: AgentIdentity,
+    private readonly fetchImpl: FetchLike = fetch,
+  ) {}
+
+  private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
+    const encoded = body === undefined ? '' : JSON.stringify(body)
+    const authorization = await signRequest(
+      {
+        identity: this.identity.publicKey,
+        signingKey: this.identity.signingPublicKey,
+        sign: async (msg) => signAgentMessage(this.identity, msg),
+      },
+      { aud: this.baseUrl, method, path, body: encoded },
+    )
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
+      headers: {
+        authorization,
+        ...(encoded ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(encoded ? { body: encoded } : {}),
+    })
+    if (!response.ok) {
+      let detail = `Storage request failed (${response.status})`
+      try {
+        const err = (await response.json()) as { error?: { code?: string; message?: string } }
+        if (err.error?.message) detail = `${err.error.code ?? 'error'}: ${err.error.message}`
+      } catch {
+        // Keep status message.
+      }
+      throw new Error(detail)
+    }
+    return response
+  }
+
+  async getAccess(): Promise<AccessDocument> {
+    if (!this.accessPromise) {
+      this.accessPromise = (async () => {
+        const response = await this.request('GET', `/v1/${this.owner}/access`)
+        const doc = AccessDocument.parse(await response.json())
+        if (doc.owner !== this.owner || !(await verifyAccessDocument(doc))) throw new Error('Invalid signed access document')
+        return doc
+      })()
+    }
+    return this.accessPromise
+  }
+
+  async hasStorageAccess(): Promise<boolean> {
+    try {
+      const doc = await this.getAccess()
+      return doc.owner === this.identity.publicKey || doc.keys.some((k) => k.grants.some((g) => g.to === this.identity.publicKey))
+    } catch {
+      return false
+    }
+  }
+
+  private async folderKey(keyId: string): Promise<Uint8Array> {
+    const cached = this.folderKeys.get(keyId)
+    if (cached) return cached
+    const doc = await this.getAccess()
+    const keyEntry = doc.keys.find((k) => k.id === keyId)
+    const grant = keyEntry?.grants.find((g) => g.to === this.identity.publicKey)
+    if (!grant) throw new Error(`This agent does not have storage decryption access for key ${keyId}`)
+    const raw = await unwrapGrant(grant, this.owner, this.identity)
+    this.folderKeys.set(keyId, raw)
+    return raw
+  }
+
+  private async openSummary(entry: { recordingId: string; encryption?: string; summary?: RecordingSummary; encryptedSummary?: string }): Promise<RecordingSummary | null> {
+    if (entry.summary) return RecordingSummary.parse(entry.summary)
+    if (!entry.encryptedSummary) return null
+    const bytes = fromBase64Url(entry.encryptedSummary)
+    const plain = await decryptObject(bytes, this.owner, `recordings/${entry.recordingId}/summary.json`, (id) => this.folderKey(id))
+    return RecordingSummary.parse(JSON.parse(textDecoder.decode(plain)))
+  }
+
+  async listRoutes(limit = 20, cursor?: string) {
+    const clamped = Math.max(1, Math.min(50, Math.floor(limit)))
+    const query = new URLSearchParams({ limit: String(clamped), ...(cursor ? { cursor } : {}) })
+    const list = RecordingList.parse(await (await this.request('GET', `/v1/${this.owner}/recordings?${query}`)).json())
+    const routes = await Promise.all(
+      list.recordings
+        .filter((entry) => !entry.deleted && !entry.expired)
+        .map(async (entry) => {
+          try {
+            const detail = await this.getRouteSummary(entry.recordingId)
+            return {
+              recordingId: entry.recordingId,
+              createdAt: entry.createdAt,
+              updatedAt: entry.updatedAt,
+              encrypted: entry.encryption !== NO_ENCRYPTION,
+              summary: detail.summary,
+            }
+          } catch (error) {
+            return {
+              recordingId: entry.recordingId,
+              createdAt: entry.createdAt,
+              updatedAt: entry.updatedAt,
+              encrypted: entry.encryption !== NO_ENCRYPTION,
+              error: error instanceof Error ? error.message : String(error),
+            }
+          }
+        }),
+    )
+    return { routes, cursor: list.cursor }
+  }
+
+  async getRouteSummary(recordingId: string) {
+    const rec = Recording.parse(await (await this.request('GET', `/v1/${this.owner}/recordings/${encodeURIComponent(recordingId)}`)).json())
+    const summary = rec.deleted || rec.expired ? null : await this.openSummary(rec)
+    return {
+      recordingId: rec.recordingId,
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+      deleted: rec.deleted,
+      expired: rec.expired,
+      encrypted: rec.encryption !== NO_ENCRYPTION,
+      summary,
+    }
+  }
+
+  async listRouteFiles(recordingId: string) {
+    const files = []
+    let cursor: string | null = null
+    for (let page = 0; page < 20; page++) {
+      const qs = cursor ? `?limit=100&cursor=${encodeURIComponent(cursor)}` : '?limit=100'
+      const batch = RecordingFileList.parse(await (await this.request('GET', `/v1/${this.owner}/recordings/${encodeURIComponent(recordingId)}/files${qs}`)).json())
+      files.push(...batch.files)
+      cursor = batch.cursor
+      if (!cursor) break
+    }
+    return files
+  }
+
+  async downloadFile(recordingId: string, file: string): Promise<Uint8Array> {
+    const objectPath = `recordings/${recordingId}/files/${file}`
+    const urls = DownloadUrls.parse(await (await this.request('POST', `/v1/${this.owner}/downloads/presign`, { paths: [objectPath] })).json())
+    const entry = urls.urls[0]
+    if (!entry) throw new Error(`File not found: ${file}`)
+    const response = await this.fetchImpl(entry.url, { method: entry.method, headers: entry.headers })
+    if (!response.ok) throw new Error(`Failed to download ${file} (${response.status})`)
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const magic = textEncoder.encode(DATA_ENCRYPTION_MAGIC)
+    const isEncrypted = bytes.length >= magic.length && magic.every((b, idx) => bytes[idx] === b)
+    if (!isEncrypted) return bytes
+    return decryptObject(bytes, this.owner, objectPath, (id) => this.folderKey(id))
+  }
+
+  close() {
+    for (const key of this.folderKeys.values()) key.fill(0)
+    this.folderKeys.clear()
+  }
+}
+
+export { toBase64Url }

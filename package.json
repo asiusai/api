@@ -17,12 +17,15 @@
     "check": "tsc --noEmit",
     "check:api": "wrangler deploy --dry-run --config api/wrangler.jsonc",
     "check:storage": "wrangler deploy --dry-run --config storage/wrangler.jsonc",
-    "deploy": "bun scripts/deploy.ts"
+    "deploy": "bun scripts/deploy.ts",
+    "postinstall": "bun scripts/prepare-capnp.ts"
   },
   "dependencies": {
     "@hono/zod-openapi": "1.6.4",
     "@noble/hashes": "2.4.0",
     "@noble/post-quantum": "0.7.1",
+    "capnp-ts": "0.7.0",
+    "fzstd": "0.1.1",
     "hono": "4.13.23",
     "zod": "4.6.6"
   },

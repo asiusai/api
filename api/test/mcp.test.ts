@@ -1,0 +1,523 @@
+import { describe, expect, test } from 'bun:test'
+import * as capnp from 'capnp-ts'
+import { fromBase64Url, toBase64Url } from '../../auth/crypto.ts'
+import { xwing } from '../../auth/pqc.ts'
+import { relayChallenge } from '../../auth/relay-auth.ts'
+import { canonicalJSON } from '../../schema/request-proof.ts'
+import { DATA_ENCRYPTION_MAGIC, STORAGE_PROTOCOL } from '../../schema/storage.ts'
+import * as Log from '../src/mcp/capnp/log.capnp.ts'
+import type { RelaySocket } from '../src/mcp/device-client.ts'
+import { analyzeLogSegment, listLogServices, queryCan, queryLog } from '../src/mcp/log-parser.ts'
+import { mcpRequest } from '../src/mcp/server.ts'
+import { decodeAgentToken, deriveAgentIdentity, encodeAgentToken, signAgentMessage } from '../src/mcp/token.ts'
+import worker from '../src/worker.ts'
+import { testEnv } from './env.ts'
+
+const encoder = new TextEncoder()
+const toBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+
+async function pkceChallenge(verifier: string) {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(verifier))
+  return toBase64Url(new Uint8Array(digest))
+}
+
+function buildSampleLog(): Uint8Array {
+  const chunks: Uint8Array[] = []
+  const push = (build: (ev: Log.Event) => void, monoNs: bigint) => {
+    const msg = new capnp.Message()
+    const ev = msg.initRoot(Log.Event)
+    ev.setLogMonoTime(capnp.Uint64.fromNumber(Number(monoNs)))
+    ev.setValid(true)
+    build(ev)
+    chunks.push(new Uint8Array(msg.toArrayBuffer()))
+  }
+
+  push((ev) => {
+    const cs = ev.initCarState()
+    cs.setVEgo(12.5)
+    cs.setSteeringTorque(1.8)
+  }, 1_000_000_000n)
+
+  push((ev) => {
+    const sd = ev.initSelfdriveState()
+    sd.setEnabled(true)
+    sd.setAlertText1('Cruise Engaged')
+    sd.setAlertText2('')
+  }, 2_000_000_000n)
+
+  push((ev) => {
+    const cs = ev.initCarState()
+    cs.setVEgo(20.0)
+    cs.setSteeringTorque(-2.5)
+  }, 3_000_000_000n)
+
+  push((ev) => {
+    const ds = ev.initDeviceState()
+    ds.setMaxTempC(62.5)
+    ds.setMemoryUsagePercent(55)
+    const cpus = ds.initCpuUsagePercent(2)
+    cpus.set(0, 42)
+    cpus.set(1, 78)
+  }, 3_500_000_000n)
+
+  push((ev) => {
+    const can = ev.initCan(2)
+    const c0 = can.get(0)
+    c0.setSrc(0)
+    c0.setAddress(0x201)
+    const d0 = c0.initDat(4)
+    d0.copyBuffer(new Uint8Array([0xde, 0xad, 0xbe, 0xef]))
+    const c1 = can.get(1)
+    c1.setSrc(1)
+    c1.setAddress(0x300)
+    const d1 = c1.initDat(2)
+    d1.copyBuffer(new Uint8Array([0x01, 0x02]))
+  }, 4_000_000_000n)
+
+  push((ev) => {
+    ev.setErrorLogMessage('RuntimeError: test fault')
+  }, 4_500_000_000n)
+
+  const total = chunks.reduce((sum, c) => sum + c.byteLength, 0)
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const c of chunks) {
+    out.set(c, offset)
+    offset += c.byteLength
+  }
+  return out
+}
+
+/** Minimal encrypted Wire v7 device simulator for testing AgentDeviceClient + MCP tools end-to-end. */
+function fakeEncryptedDevice(deviceSeed: string, rpcHandler: (method: string, params: Record<string, unknown>) => unknown) {
+  const device = deriveAgentIdentity(deviceSeed)
+  return async (targetDevice: string, callerIdentity: string): Promise<RelaySocket> => {
+    expect(targetDevice).toBe(device.publicKey)
+    let onMsg: (data: string) => void = () => {}
+    let onClose: (reason?: string) => void = () => {}
+    const challenge = crypto.randomUUID()
+    let authenticated = false
+    let sendKey!: CryptoKey
+    let recvKey!: CryptoKey
+    let sid = ''
+    let tx = 0
+
+    const emit = (obj: unknown) => queueMicrotask(() => onMsg(JSON.stringify(obj)))
+
+    const socket: RelaySocket = {
+      send: (raw: string) => {
+        void (async () => {
+          const msg = JSON.parse(raw) as Record<string, unknown>
+          if (!authenticated) {
+            if (msg.type === 'authenticate') {
+              authenticated = true
+              emit({ type: 'ready', session: challenge })
+            }
+            return
+          }
+          if (msg.type === 'peer' && typeof msg.payload === 'string') {
+            const wire = JSON.parse(msg.payload) as Record<string, unknown>
+            if (wire.type === 'hello') {
+              const { cipherText, sharedSecret } = xwing.encapsulate(fromBase64Url(String(wire.kem)))
+              const unsignedHello = Object.fromEntries(Object.entries(wire).filter(([k]) => k !== 'sig'))
+              const helloDigest = new Uint8Array(await crypto.subtle.digest('SHA-384', toBuffer(encoder.encode(canonicalJSON(unsignedHello)))))
+              const base = {
+                v: 7,
+                type: 'welcome',
+                from: device.publicKey,
+                to: callerIdentity,
+                transport: 'web',
+                hello: toBase64Url(helloDigest),
+                nonce: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+                kem: toBase64Url(cipherText),
+                key: device.signingPublicKey,
+              }
+              const sig = toBase64Url(signAgentMessage(device, encoder.encode(`asius-session-xwing-v1\n${canonicalJSON(base)}`)))
+              const welcome = { ...base, sig }
+              const salt = new Uint8Array(await crypto.subtle.digest('SHA-384', toBuffer(encoder.encode(canonicalJSON([unsignedHello, base])))))
+              sid = toBase64Url(salt)
+              const material = await crypto.subtle.importKey('raw', toBuffer(sharedSecret), 'HKDF', false, ['deriveKey'])
+              recvKey = await crypto.subtle.deriveKey(
+                { name: 'HKDF', hash: 'SHA-384', salt: toBuffer(salt), info: encoder.encode('asius-session-xwing-v1:initiator') },
+                material,
+                { name: 'AES-GCM', length: 256 },
+                false,
+                ['encrypt', 'decrypt'],
+              )
+              sendKey = await crypto.subtle.deriveKey(
+                { name: 'HKDF', hash: 'SHA-384', salt: toBuffer(salt), info: encoder.encode('asius-session-xwing-v1:responder') },
+                material,
+                { name: 'AES-GCM', length: 256 },
+                false,
+                ['encrypt', 'decrypt'],
+              )
+              emit({ type: 'peer', from: device.publicKey, to: callerIdentity, payload: JSON.stringify(welcome) })
+              // Also push an initial liveState event via encrypted data frame.
+              const liveBody = JSON.stringify({ type: 'event', name: 'liveState', payload: { deviceName: 'Bench Dragon', busy: null, os: { version: '0.1' } } })
+              const n = ++tx
+              const hdr = { v: 7, type: 'data', from: device.publicKey, to: callerIdentity, transport: 'web', sid, n }
+              const iv = new Uint8Array(12)
+              new DataView(iv.buffer).setUint32(8, n)
+              const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: toBuffer(encoder.encode(canonicalJSON(hdr))) }, sendKey, toBuffer(encoder.encode(liveBody)))
+              emit({ type: 'peer', from: device.publicKey, to: callerIdentity, payload: JSON.stringify({ ...hdr, ciphertext: toBase64Url(new Uint8Array(ct)) }) })
+              return
+            }
+            if (wire.type === 'data') {
+              const hdr = Object.fromEntries(['v', 'type', 'from', 'to', 'transport', 'sid', 'n'].map((k) => [k, wire[k]]))
+              const iv = new Uint8Array(12)
+              new DataView(iv.buffer).setUint32(8, Number(wire.n))
+              const plain = await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv, additionalData: toBuffer(encoder.encode(canonicalJSON(hdr))) },
+                recvKey,
+                toBuffer(fromBase64Url(String(wire.ciphertext))),
+              )
+              const rpc = JSON.parse(new TextDecoder().decode(plain)) as { id: number; method: string; params?: Record<string, unknown> }
+              const result = rpcHandler(rpc.method, rpc.params ?? {})
+              const replyText = JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result })
+              const n = ++tx
+              const rHdr = { v: 7, type: 'data', from: device.publicKey, to: callerIdentity, transport: 'web', sid, n }
+              const rIv = new Uint8Array(12)
+              new DataView(rIv.buffer).setUint32(8, n)
+              const rCt = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: rIv, additionalData: toBuffer(encoder.encode(canonicalJSON(rHdr))) }, sendKey, toBuffer(encoder.encode(replyText)))
+              emit({ type: 'peer', from: device.publicKey, to: callerIdentity, payload: JSON.stringify({ ...rHdr, ciphertext: toBase64Url(new Uint8Array(rCt)) }) })
+            }
+          }
+        })()
+      },
+      close: () => onClose('closed'),
+      onMessage: (handler) => {
+        onMsg = handler
+        emit({ type: 'challenge', challenge })
+      },
+      onClose: (handler) => {
+        onClose = handler
+      },
+    }
+    return socket
+  }
+}
+
+describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
+  test('OAuth 2.1 discovery, DCR, PKCE code exchange, QR status polling, and stateless refresh', async () => {
+    const { env } = testEnv()
+    const deviceSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const device = deriveAgentIdentity(deviceSeed).publicKey
+    const agentSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+
+    // 1. Discovery metadata
+    const prm = await worker.fetch(new Request('https://api.asius.ai/.well-known/oauth-protected-resource'), env)
+    expect(prm.status).toBe(200)
+    expect(await prm.json()).toMatchObject({ resource: 'https://api.asius.ai/mcp', authorization_servers: ['https://api.asius.ai'] })
+
+    const asm = await worker.fetch(new Request('https://api.asius.ai/.well-known/oauth-authorization-server'), env)
+    expect(asm.status).toBe(200)
+    expect(await asm.json()).toMatchObject({
+      issuer: 'https://api.asius.ai',
+      authorization_endpoint: 'https://api.asius.ai/oauth/authorize',
+      token_endpoint: 'https://api.asius.ai/oauth/token',
+      registration_endpoint: 'https://api.asius.ai/oauth/register',
+      client_id_metadata_document_supported: true,
+    })
+
+    // 2. DCR registration
+    const reg = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ client_name: 'Gemini', redirect_uris: ['https://vertexaisearch.cloud.google.com/oauth-redirect'] }),
+      }),
+      env,
+    )
+    expect(reg.status).toBe(201)
+    const client = (await reg.json()) as { client_id: string }
+    expect(client.client_id.startsWith('dcr_')).toBe(true)
+
+    // 3. /oauth/authorize redirects to app.asius.ai/authorize
+    const verifier = 'v'.repeat(48)
+    const challenge = await pkceChallenge(verifier)
+    const authRes = await worker.fetch(
+      new Request(
+        `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent('https://vertexaisearch.cloud.google.com/oauth-redirect')}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz123`,
+      ),
+      env,
+    )
+    expect(authRes.status).toBe(302)
+    const location = new URL(authRes.headers.get('location')!)
+    expect(location.origin).toBe('https://app.asius.ai')
+    expect(location.pathname).toBe('/authorize')
+    const reqId = location.searchParams.get('request')!
+    expect(reqId).toMatch(/^[a-f0-9]{48}$/)
+
+    // 4. Consent page fetches metadata
+    const infoRes = await worker.fetch(new Request(`https://api.asius.ai/oauth/request?request=${reqId}`), env)
+    expect(infoRes.status).toBe(200)
+    expect(await infoRes.json()).toMatchObject({ clientName: 'Gemini', redirectHost: 'vertexaisearch.cloud.google.com', completed: false })
+
+    // 5. Consent page completes authorization with browser-generated seed
+    const completeRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/complete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ request: reqId, seed: agentSeed, device }),
+      }),
+      env,
+    )
+    expect(completeRes.status).toBe(200)
+    const { redirectUrl } = (await completeRes.json()) as { redirectUrl: string }
+    const callback = new URL(redirectUrl)
+    expect(callback.origin).toBe('https://vertexaisearch.cloud.google.com')
+    expect(callback.searchParams.get('state')).toBe('xyz123')
+    const code = callback.searchParams.get('code')!
+
+    // 6. Status endpoint returns redirectUrl once (for QR phone-approval handoff), then expires
+    const status1 = await worker.fetch(new Request(`https://api.asius.ai/oauth/status?request=${reqId}`), env)
+    expect(await status1.json()).toEqual({ status: 'completed', redirectUrl })
+    const status2 = await worker.fetch(new Request(`https://api.asius.ai/oauth/status?request=${reqId}`), env)
+    expect(await status2.json()).toEqual({ status: 'expired' })
+
+    // 7. Wrong PKCE verifier fails and consumes the single-use code
+    const badVerifier = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: 'wrong'.repeat(12),
+          client_id: client.client_id,
+          redirect_uri: 'https://vertexaisearch.cloud.google.com/oauth-redirect',
+        }),
+      }),
+      env,
+    )
+    expect(badVerifier.status).toBe(400)
+
+    // Repeat authorize + complete with valid PKCE verifier
+    const authRes2 = await worker.fetch(
+      new Request(
+        `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent('https://vertexaisearch.cloud.google.com/oauth-redirect')}&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      env,
+    )
+    const reqId2 = new URL(authRes2.headers.get('location')!).searchParams.get('request')!
+    const complete2 = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/complete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ request: reqId2, seed: agentSeed, device }),
+      }),
+      env,
+    )
+    const code2 = new URL(((await complete2.json()) as { redirectUrl: string }).redirectUrl).searchParams.get('code')!
+    const tokenRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: code2,
+          code_verifier: verifier,
+          client_id: client.client_id,
+          redirect_uri: 'https://vertexaisearch.cloud.google.com/oauth-redirect',
+        }),
+      }),
+      env,
+    )
+    expect(tokenRes.status).toBe(200)
+    const tokens = (await tokenRes.json()) as { access_token: string; refresh_token: string; token_type: string; expires_in: number }
+    expect(tokens.token_type).toBe('Bearer')
+    expect(decodeAgentToken(tokens.access_token)).toMatchObject({ seed: agentSeed, device, clientId: client.client_id })
+
+    // 8. Stateless refresh works without DB entry
+    const refreshRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: client.client_id }),
+      }),
+      env,
+    )
+    expect(refreshRes.status).toBe(200)
+    const refreshed = (await refreshRes.json()) as { access_token: string }
+    expect(decodeAgentToken(refreshed.access_token)).toMatchObject({ seed: agentSeed, device })
+  })
+
+  test('Capnp log parser lists services, queries logs, queries CAN, and analyzes segments', () => {
+    const raw = buildSampleLog()
+    const services = listLogServices(raw)
+    expect(services.totalEvents).toBe(6)
+    expect(services.services.carState).toBe(2)
+    expect(services.services.can).toBe(1)
+
+    const queried = queryLog(raw, { services: ['carState'], fields: ['vEgo'] })
+    expect(queried.count).toBe(2)
+    expect(queried.records[0].data).toEqual({ vEgo: 12.5 })
+    expect(queried.records[1].data).toEqual({ vEgo: 20 })
+
+    const can = queryCan(raw, { addresses: [0x201] })
+    expect(can.count).toBe(1)
+    expect(can.frames[0]).toMatchObject({ bus: 0, address: 0x201, addressHex: '0x201', dataHex: 'deadbeef', length: 4 })
+
+    const analysis = analyzeLogSegment(raw)
+    expect(analysis.speedMps).toEqual({ min: 12.5, avg: 16.25, max: 20 })
+    expect(analysis.maxAbsSteeringTorque).toBe(2.5)
+    expect(analysis.maxTempC).toBe(62.5)
+    expect(analysis.maxCpuUsagePct).toBe(78)
+    expect(analysis.alerts[0]?.text1).toBe('Cruise Engaged')
+    expect(analysis.errors[0]?.message).toContain('RuntimeError: test fault')
+  })
+
+  test('MCP Streamable HTTP: 401 challenge, permission-filtered tools, encrypted device RPC, and encrypted storage routes/logs', async () => {
+    const { env } = testEnv()
+    const deviceSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const deviceId = deriveAgentIdentity(deviceSeed)
+    const agentSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const agentId = deriveAgentIdentity(agentSeed)
+    const token = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey, storageHost: 'https://storage.test' })
+
+    // Unauthenticated request gets RFC 9728 WWW-Authenticate 401
+    const unauth = await mcpRequest(new Request('https://api.asius.ai/mcp', { method: 'POST', body: '{}' }), env)
+    expect(unauth.status).toBe(401)
+    expect(unauth.headers.get('www-authenticate')).toContain('resource_metadata="https://api.asius.ai/.well-known/oauth-protected-resource"')
+
+    // Build an encrypted storage fixture (access.json + summary.json + 0/qlog.zst)
+    const folderKey = crypto.getRandomValues(new Uint8Array(32))
+    const keyId = 'k_testkey1'
+    const wrapGrant = async (recipient: { publicKey: string; storagePublicKey: string }) => {
+      const { cipherText, sharedSecret } = xwing.encapsulate(fromBase64Url(recipient.storagePublicKey))
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const header = {
+        v: STORAGE_PROTOCOL,
+        alg: 'XWING-HKDF-SHA384-A256GCM' as const,
+        from: deviceId.publicKey,
+        to: recipient.publicKey,
+        owner: deviceId.publicKey,
+        keyId,
+        kem: toBase64Url(cipherText),
+        iv: toBase64Url(iv),
+      }
+      const hkdfKey = await crypto.subtle.importKey('raw', toBuffer(sharedSecret), 'HKDF', false, ['deriveKey'])
+      const wrapKey = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-384', salt: encoder.encode(`asius-data-access-xwing-v1:${deviceId.publicKey}:${keyId}`), info: encoder.encode(`${deviceId.publicKey}:${recipient.publicKey}`) },
+        hkdfKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt'],
+      )
+      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: toBuffer(encoder.encode(canonicalJSON(header))) }, wrapKey, toBuffer(folderKey))
+      const { owner: _, ...grant } = header
+      return { ...grant, ciphertext: toBase64Url(new Uint8Array(ct)) }
+    }
+    const unsignedAccess = {
+      v: STORAGE_PROTOCOL,
+      owner: deviceId.publicKey,
+      signingKey: deviceId.signingPublicKey,
+      version: 1,
+      updatedAt: Date.now(),
+      activeKey: keyId,
+      authorizedApps: [agentId.publicKey],
+      keys: [{ id: keyId, createdAt: Date.now(), grants: [await wrapGrant(deviceId), await wrapGrant(agentId)] }],
+    }
+    const accessDoc = { ...unsignedAccess, signature: toBase64Url(signAgentMessage(deviceId, encoder.encode(canonicalJSON(unsignedAccess)))) }
+
+    const encryptObj = async (path: string, plaintext: Uint8Array) => {
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const header = { v: STORAGE_PROTOCOL, alg: 'HKDF-SHA256-A256GCM' as const, owner: deviceId.publicKey, path, keyId, iv: toBase64Url(iv), plaintextLength: plaintext.byteLength }
+      const hkdfKey = await crypto.subtle.importKey('raw', toBuffer(folderKey), 'HKDF', false, ['deriveKey'])
+      const objKey = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: encoder.encode(`asius-data-object-v1:${deviceId.publicKey}:${keyId}`), info: encoder.encode(path) },
+        hkdfKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt'],
+      )
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: toBuffer(encoder.encode(canonicalJSON(header))) }, objKey, toBuffer(plaintext)))
+      const magic = encoder.encode(DATA_ENCRYPTION_MAGIC)
+      const hdrBytes = encoder.encode(JSON.stringify(header))
+      const out = new Uint8Array(magic.byteLength + 4 + hdrBytes.byteLength + ct.byteLength)
+      out.set(magic, 0)
+      new DataView(out.buffer).setUint32(magic.byteLength, hdrBytes.byteLength, false)
+      out.set(hdrBytes, magic.byteLength + 4)
+      out.set(ct, magic.byteLength + 4 + hdrBytes.byteLength)
+      return out
+    }
+
+    const summaryJson = encoder.encode(JSON.stringify({ v: 1, recordingId: 'route_1', program: 'openpilot', status: 'complete', startTime: 1700000000000, durationSeconds: 60 }))
+    const encryptedSummary = toBase64Url(await encryptObj('recordings/route_1/summary.json', summaryJson))
+    const encryptedLog = await encryptObj('recordings/route_1/files/0/qlog', buildSampleLog())
+
+    const fakeFetch = async (input: RequestInfo | URL) => {
+      const url = new URL(String(input))
+      if (url.pathname === `/v1/${deviceId.publicKey}/access`) return Response.json(accessDoc)
+      if (url.pathname === `/v1/${deviceId.publicKey}/recordings`) {
+        return Response.json({ recordings: [{ recordingId: 'route_1', createdAt: 1, updatedAt: 1, etag: 'e1', deleted: false, expired: false }], cursor: null })
+      }
+      if (url.pathname === `/v1/${deviceId.publicKey}/recordings/route_1`) {
+        return Response.json({ recordingId: 'route_1', createdAt: 1, updatedAt: 1, etag: 'e1', deleted: false, expired: false, encryptedSummary })
+      }
+      if (url.pathname === `/v1/${deviceId.publicKey}/recordings/route_1/files`) {
+        return Response.json({
+          files: [{ path: 'recordings/route_1/files/0/qlog', file: '0/qlog', contentType: 'application/octet-stream', plaintextLength: 100, storedLength: encryptedLog.byteLength, checksumSha256: 'A'.repeat(43), uploadedAt: 1 }],
+          cursor: null,
+        })
+      }
+      if (url.pathname === `/v1/${deviceId.publicKey}/downloads/presign`) {
+        return Response.json({ urls: [{ method: 'GET', url: 'https://storage.test/blob/0/qlog', headers: {}, expiresAt: Date.now() + 60_000, path: 'recordings/route_1/files/0/qlog' }] })
+      }
+      if (url.pathname === '/blob/0/qlog') return new Response(encryptedLog)
+      return new Response('not found', { status: 404 })
+    }
+
+    const deps = {
+      fetchImpl: fakeFetch as typeof fetch,
+      relayConnector: () =>
+        fakeEncryptedDevice(deviceSeed, (method, params) => {
+          if (method === 'getCapabilities') {
+            return { permissions: { storage: true, read: true, write: true }, os: { version: '0.1', methods: ['getCapabilities', 'execCommand'] }, stack: null }
+          }
+          if (method === 'execCommand') {
+            return { exitCode: 0, stdout: `ran:${String(params.command)}`, stderr: '', timedOut: false, truncated: false }
+          }
+          throw new Error(`unexpected method ${method}`)
+        }),
+    }
+
+    const callMcp = async (rpc: Record<string, unknown>) => {
+      const res = await mcpRequest(
+        new Request('https://api.asius.ai/mcp', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...rpc }),
+        }),
+        env,
+        deps,
+      )
+      expect(res.status).toBe(200)
+      return (await res.json()) as { result?: any; error?: any }
+    }
+
+    const init = await callMcp({ method: 'initialize', params: { protocolVersion: '2025-11-25' } })
+    expect(init.result.serverInfo.name).toBe('asius-device')
+
+    const list = await callMcp({ method: 'tools/list' })
+    const toolNames = list.result.tools.map((t: { name: string }) => t.name)
+    expect(toolNames).toContain('run_command')
+    expect(toolNames).toContain('analyze_route')
+
+    const state = await callMcp({ method: 'tools/call', params: { name: 'get_device_state', arguments: {} } })
+    expect(state.result.isError).toBe(false)
+    expect(state.result.structuredContent.liveState.deviceName).toBe('Bench Dragon')
+
+    const exec = await callMcp({ method: 'tools/call', params: { name: 'run_command', arguments: { command: 'uname -a' } } })
+    expect(exec.result.structuredContent.stdout).toBe('ran:uname -a')
+
+    const routes = await callMcp({ method: 'tools/call', params: { name: 'list_routes', arguments: {} } })
+    expect(routes.result.structuredContent.routes[0].recordingId).toBe('route_1')
+
+    const analysis = await callMcp({ method: 'tools/call', params: { name: 'analyze_route', arguments: { route_id: 'route_1' } } })
+    expect(analysis.result.structuredContent.segments[0].speedMps.max).toBe(20)
+    expect(analysis.result.structuredContent.segments[0].errors[0].message).toContain('test fault')
+  })
+})
+
+export { relayChallenge }

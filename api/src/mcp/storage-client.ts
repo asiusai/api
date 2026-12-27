@@ -114,7 +114,7 @@ export class AgentStorageClient {
     readonly baseUrl: string,
     readonly owner: string,
     private readonly identity: AgentIdentity,
-    private readonly fetchImpl: FetchLike = fetch,
+    private readonly fetchImpl: FetchLike = (input, init) => fetch(input, init),
   ) {}
 
   private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
@@ -127,7 +127,8 @@ export class AgentStorageClient {
       },
       { aud: this.baseUrl, method, path, body: encoded },
     )
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const doFetch = this.fetchImpl
+    const response = await doFetch(`${this.baseUrl}${path}`, {
       method,
       headers: {
         authorization,
@@ -252,7 +253,8 @@ export class AgentStorageClient {
     const urls = DownloadUrls.parse(await (await this.request('POST', `/v1/${this.owner}/downloads/presign`, { paths: [objectPath] })).json())
     const entry = urls.urls[0]
     if (!entry) throw new Error(`File not found: ${file}`)
-    const response = await this.fetchImpl(entry.url, { method: entry.method, headers: entry.headers })
+    const doFetch = this.fetchImpl
+    const response = await doFetch(entry.url, { method: entry.method, headers: entry.headers })
     if (!response.ok) throw new Error(`Failed to download ${file} (${response.status})`)
     const bytes = new Uint8Array(await response.arrayBuffer())
     const magic = textEncoder.encode(DATA_ENCRYPTION_MAGIC)

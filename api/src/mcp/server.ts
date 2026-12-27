@@ -818,7 +818,7 @@ export async function mcpRequest(request: Request, env: McpEnv, deps: McpDepende
     },
     withStorage: async (fn) => {
       const storageOrigin = await resolveStorageOrigin(payload.device, env.REGISTRY, payload.storageHost)
-      const storage = new AgentStorageClient(storageOrigin, payload.device, identity, deps.fetchImpl ?? fetch)
+      const storage = new AgentStorageClient(storageOrigin, payload.device, identity, deps.fetchImpl)
       try {
         return await fn(storage)
       } finally {

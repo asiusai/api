@@ -2,6 +2,7 @@ import type { DurableObjectNamespace } from '@cloudflare/workers-types'
 import { z } from 'zod'
 import type { RateLimiter } from '../ip-limit.ts'
 import { AgentDeviceClient, DeviceRpcError, durableObjectRelayConnector, externalRelayConnector, type RelaySocketConnector } from './device-client.ts'
+import { mcpLandingPage } from './landing.ts'
 import { analyzeLogSegment, listLogServices, queryCan, queryLog } from './log-parser.ts'
 import { AgentStorageClient, resolveStorageOrigin, type FetchLike } from './storage-client.ts'
 import { decodeAgentToken, deriveAgentIdentity, wipeAgentIdentity, type AgentIdentity, type AgentTokenPayload } from './token.ts'
@@ -969,9 +970,23 @@ async function handleJsonRpcMessage(msg: unknown, ctx: ToolContext): Promise<Rec
   return isNotification ? null : jsonRpcError(id, -32601, `Method not found: ${method}`)
 }
 
+function isBrowserHtmlRequest(request: Request): boolean {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return false
+  if (request.headers.has('authorization') || request.headers.has('mcp-session-id') || request.headers.has('mcp-protocol-version')) return false
+  const accept = (request.headers.get('accept') ?? '').toLowerCase()
+  if (accept.includes('text/event-stream')) return false
+  return accept.includes('text/html')
+}
+
 export async function mcpRequest(request: Request, env: McpEnv, deps: McpDependencies = {}): Promise<Response> {
   if (request.method === 'DELETE') return new Response(null, { status: 204 })
-  if (request.method === 'GET') return Response.json({ error: 'method_not_allowed', message: 'Use POST for Streamable HTTP MCP requests' }, { status: 405, headers: { allow: 'POST, DELETE, OPTIONS' } })
+  if (isBrowserHtmlRequest(request)) return mcpLandingPage(originOf(request), TOOLS, request.method === 'HEAD')
+  if (request.method === 'GET') {
+    return Response.json(
+      { error: 'method_not_allowed', message: 'Use POST for Streamable HTTP MCP requests' },
+      { status: 405, headers: { allow: 'POST, DELETE, OPTIONS', vary: 'Accept' } },
+    )
+  }
   if (request.method !== 'POST') return Response.json({ error: 'method_not_allowed' }, { status: 405, headers: { allow: 'POST, DELETE, OPTIONS' } })
 
   const clientIp = request.headers.get('CF-Connecting-IP') ?? '127.0.0.1'

@@ -402,6 +402,33 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
     const icoRes = await worker.fetch(new Request('https://api.asius.ai/favicon.ico'), env)
     expect(icoRes.status).toBe(200)
     expect(icoRes.headers.get('content-type')).toBe('image/x-icon')
+
+    // 12. GET /mcp serves browser setup instructions for text/html, while keeping 405 for MCP SSE probes
+    const htmlRes = await worker.fetch(
+      new Request('https://api.asius.ai/mcp', {
+        headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' },
+      }),
+      env,
+    )
+    expect(htmlRes.status).toBe(200)
+    expect(htmlRes.headers.get('content-type')).toContain('text/html')
+    expect(htmlRes.headers.get('vary')).toBe('Accept')
+    const html = await htmlRes.text()
+    expect(html).toContain('https://api.asius.ai/mcp')
+    expect(html).toContain('OAuth 2.1')
+    expect(html).toContain('Create agent key')
+    expect(html).toContain('list_routes')
+    expect(html).toContain('run_command')
+
+    const sseProbe = await worker.fetch(new Request('https://api.asius.ai/mcp', { headers: { accept: 'text/event-stream' } }), env)
+    expect(sseProbe.status).toBe(405)
+    const authGet = await worker.fetch(
+      new Request('https://api.asius.ai/mcp', { headers: { accept: 'text/html', authorization: 'Bearer test' } }),
+      env,
+    )
+    expect(authGet.status).toBe(405)
+    const plainGet = await worker.fetch(new Request('https://api.asius.ai/mcp'), env)
+    expect(plainGet.status).toBe(405)
   })
 
   test('Capnp log parser lists services, queries logs, queries CAN, and analyzes segments', () => {

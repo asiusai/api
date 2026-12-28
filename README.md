@@ -58,7 +58,7 @@ flowchart LR
 | `GET /v1/nav/search`, `/v1/nav/places/{id}`, `/v1/nav/directions`, `/v1/nav/tiles/{z}/{x}/{y}.pbf` | Authenticated Asius navigation search, routing, and street vector tiles. Needs a registered device signature and counts toward daily quotas. |
 | `GET /.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | OAuth 2.1 metadata for remote MCP clients (CIMD and DCR supported). |
 | `POST /oauth/register`, `GET /oauth/authorize`, `POST /oauth/token` | OAuth 2.1 authorization bridge redirecting to `app.asius.ai/authorize`. Issues self-contained Bearer tokens carrying the agent's own 64-byte Asius seed. |
-| `POST /mcp` | Streamable HTTP MCP endpoint for authorized AI agents (device state, settings/params, files, structured shell commands, routes, and Cap'n Proto log/CAN parsing). |
+| `POST /mcp` (`GET /mcp` for browser instructions) | Streamable HTTP MCP endpoint for authorized AI agents (device state, settings/params, files, structured shell commands, routes, and Cap'n Proto log/CAN parsing). Regular browsers opening `GET /mcp` with `Accept: text/html` receive a setup guide. |
 
 ### Storage
 

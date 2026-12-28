@@ -373,3 +373,22 @@ test('allowlisted guests open parallel sessions, owner slot stays reserved, and 
     restore()
   }
 })
+
+test('unresponsive dead owner socket is evicted when an allowlisted peer times out waiting for admission', async () => {
+  const h = await harness()
+  const guest = h.socket(h.app.publicKey, false, h.host.state().challenge)
+  const signature = await signRelayChallenge(h.owner.publicKey, h.app.publicKey, guest.state().challenge, '', h.app.privateKey)
+  await h.send(guest, { type: 'authenticate', key: signingPublicKeyFromPrivateKey(h.app.privateKey), signature })
+  expect(guest.state().authenticated).toBe(true)
+  expect(guest.state().admitted).toBe(false)
+  const deadline = guest.state().expires
+  const clock = spyOn(Date, 'now').mockReturnValue(deadline + 1)
+  try {
+    await h.peer.alarm()
+    expect(h.host.ws.readyState).toBe(3)
+    expect(h.host.reasons).toContain('Owner unresponsive')
+    expect(guest.ws.readyState).toBe(3)
+  } finally {
+    clock.mockRestore()
+  }
+})

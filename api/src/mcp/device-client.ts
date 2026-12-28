@@ -331,12 +331,18 @@ export class AgentDeviceClient {
       resolveReady = resolve
       rejectReady = reject
     })
+    let roomReady = false
     const timer = setTimeout(() => {
       this.close()
-      rejectReady(new Error('Device session handshake timed out'))
+      rejectReady(
+        new Error(
+          roomReady
+            ? 'Device session handshake timed out'
+            : 'Device did not respond on the relay (it may be offline or rebooting)',
+        ),
+      )
     }, timeoutMs)
 
-    let roomReady = false
     let delivery = Promise.resolve()
 
     ws.onClose((reason) => {

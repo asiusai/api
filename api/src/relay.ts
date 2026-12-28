@@ -29,6 +29,8 @@ type Session = {
   window: number
   messages: number
   bytes: number
+  lastSeen?: number
+  joinedAt?: number
   handoffUntil?: number
   ipHash?: string
   allowlist?: Allowlist
@@ -230,6 +232,7 @@ export class Peer {
           const previous = this.owner()
           if (previous) this.remove(previous, 1012, 'Owner replaced')
           s.admitted = true
+          s.lastSeen = Date.now()
           delete s.ipHash
           ws.serializeAttachment(s)
           this.send(ws, { type: 'ready', session: s.challenge })
@@ -243,7 +246,9 @@ export class Peer {
               return this.remove(ws, 1008, 'Access denied')
             }
           }
-          s.expires = Date.now() + ADMIT_TIMEOUT_MS
+          const now = Date.now()
+          s.joinedAt = now
+          s.expires = now + ADMIT_TIMEOUT_MS
           ws.serializeAttachment(s)
           await this.scheduleAlarm(s.expires)
           this.send(owner, { type: 'join', connection: s.challenge, from: s.id, admission })
@@ -267,11 +272,13 @@ export class Peer {
     if (json.type === 'ack') {
       if (!Number.isSafeInteger(json.delivery) || json.delivery < 1 || json.delivery > s.sent) return this.remove(ws, 1008, 'Invalid acknowledgement')
       s.pending = s.pending.filter(([n]) => n > json.delivery)
+      if (ws === owner) s.lastSeen = Date.now()
       ws.serializeAttachment(s)
       return
     }
     if (!Number.isSafeInteger(json.sequence) || json.sequence <= s.sequence) return this.remove(ws, 1008, 'Invalid sequence')
     s.sequence = json.sequence
+    if (ws === owner) s.lastSeen = Date.now()
     ws.serializeAttachment(s)
     if (ws === owner && !s.handoffUntil && json.type === 'allowlist') {
       if (
@@ -344,12 +351,23 @@ export class Peer {
   }
   async alarm() {
     let next = Infinity
+    const now = Date.now()
     for (const ws of this.sockets()) {
       const s = attachment(ws)
       const expires = s.admitted ? s.handoffUntil : Math.min(s.expires, s.handoffUntil ?? Infinity)
       if (!expires) continue
-      if (expires <= Date.now()) this.remove(ws, 1008, s.admitted ? 'Pairing code expired' : 'Admission timed out')
-      else next = Math.min(next, expires)
+      if (expires <= now) {
+        if (!s.admitted && s.authenticated && !s.handoffUntil && s.owner && s.joinedAt !== undefined) {
+          const owner = this.owner()
+          if (owner && attachment(owner).challenge === s.owner && (attachment(owner).lastSeen ?? 0) < s.joinedAt) {
+            this.remove(owner, 1011, 'Owner unresponsive')
+            continue
+          }
+        }
+        this.remove(ws, 1008, s.admitted ? 'Pairing code expired' : 'Admission timed out')
+      } else {
+        next = Math.min(next, expires)
+      }
     }
     if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next)
   }

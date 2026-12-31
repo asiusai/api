@@ -1,16 +1,6 @@
 import { fromBase64Url } from '../../auth/crypto.ts'
 import { fail } from '../../auth/errors.ts'
-import {
-  EncryptedSummaryWrite,
-  MAX_SUMMARY_BYTES,
-  NO_ENCRYPTION,
-  parseFilePath,
-  PlainSummaryWrite,
-  RecordingFile,
-  RecordingSummary,
-  summaryPath,
-  type RecordingEntry,
-} from '../../schema/storage.ts'
+import { EncryptedSummaryWrite, MAX_SUMMARY_BYTES, NO_ENCRYPTION, parseFilePath, PlainSummaryWrite, RecordingFile, RecordingSummary, summaryPath, type RecordingEntry } from '../../schema/storage.ts'
 import { decodeEncryptedObject } from './crypto.ts'
 import type { StorageDriver } from './storage.ts'
 import type { UsageStore } from './usage-store.ts'
@@ -71,7 +61,7 @@ const parseSummaryWrite = (owner: string, recordingId: string, value: unknown, d
   }
   const body = EncryptedSummaryWrite.safeParse(value)
   if (!body.success) return fail('bad_request', 'Invalid recording summary')
-  let header
+  let header: ReturnType<typeof decodeEncryptedObject>['header']
   try {
     header = decodeEncryptedObject(fromBase64Url(body.data.encrypted)).header
   } catch {

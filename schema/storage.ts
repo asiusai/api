@@ -210,8 +210,10 @@ export const RecordingEntry = z.object({
   encryption: Encryption.optional(),
 })
 export type RecordingEntry = z.infer<typeof RecordingEntry>
-/** `GET /v1/<owner>/recordings?limit=1..100&cursor=`: newest first by `createdAt`. */
-export const RecordingList = z.object({ recordings: RecordingEntry.array(), cursor: z.string().nullable() })
+export const RecordingListItem = RecordingEntry.extend({ encryptedSummary: z.string().optional(), summary: RecordingSummary.optional() })
+export type RecordingListItem = z.infer<typeof RecordingListItem>
+/** `GET /v1/<owner>/recordings?limit=1..100&cursor=&includeSummary=1`: newest first by `createdAt`. */
+export const RecordingList = z.object({ recordings: RecordingListItem.array(), cursor: z.string().nullable() })
 export type RecordingList = z.infer<typeof RecordingList>
 /** `GET /v1/<owner>/recordings/<id>`: the entry and its stored summary (`encryptedSummary` or `summary`). */
 // Plain files are published without a key. Encrypted files require their 256-bit file key.

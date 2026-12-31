@@ -3,7 +3,6 @@
   "name": "asius-storage",
   "main": "src/worker.ts",
   "compatibility_date": "2026-08-14",
-  "compatibility_flags": ["nodejs_compat"],
   "secrets_store_secrets": [
     {
       "binding": "STORAGE_S3_ACCESS_KEY_ID",

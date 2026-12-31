@@ -4,9 +4,11 @@ import { readLimitedBody } from '../body.ts'
 import type { RateLimiter } from '../ip-limit.ts'
 import { AgentDeviceClient, DeviceRpcError, durableObjectRelayConnector, externalRelayConnector, type RelaySocketConnector } from './device-client.ts'
 import { mcpLandingPage } from './landing.ts'
-import { analyzeLogSegment, listLogServices, queryCan, queryLog } from './log-parser.ts'
 import { AgentStorageClient, resolveStorageOrigin, type FetchLike } from './storage-client.ts'
 import { decodeAgentToken, deriveAgentIdentity, wipeAgentIdentity, type AgentIdentity, type AgentTokenPayload } from './token.ts'
+
+let logParserPromise: Promise<typeof import('./log-parser.ts')> | undefined
+const getLogParser = () => (logParserPromise ??= import('./log-parser.ts'))
 
 export type McpEnv = {
   PEERS: DurableObjectNamespace
@@ -331,7 +333,7 @@ const TOOLS: ToolDefinition[] = [
     handler: async (args, ctx) => {
       const { route_id, segment, log_type } = LIST_LOG_SERVICES_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
-        const { file, entry, available } = await resolveLogFile(s, route_id, segment, log_type)
+        const [{ file, entry, available }, { listLogServices }] = await Promise.all([resolveLogFile(s, route_id, segment, log_type), getLogParser()])
         const bytes = await s.downloadFile(route_id, file, entry)
         return { route_id, segment, file, availableLogTypes: available, ...listLogServices(bytes) }
       })
@@ -362,7 +364,7 @@ const TOOLS: ToolDefinition[] = [
     handler: async (args, ctx) => {
       const parsed = QUERY_LOG_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
-        const { file, entry } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
+        const [{ file, entry }, { queryLog }] = await Promise.all([resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type), getLogParser()])
         const bytes = await s.downloadFile(parsed.route_id, file, entry)
         return {
           route_id: parsed.route_id,
@@ -409,7 +411,7 @@ const TOOLS: ToolDefinition[] = [
         if (parsed.segments && selected.length === 0) {
           throw new Error(`Requested segment(s) [${parsed.segments.join(', ')}] not uploaded for route ${parsed.route_id}. Available uploaded qlog segments: [${availableSegments.join(', ')}].`)
         }
-        const presigned = await s.presignFiles(parsed.route_id, selected.map((q) => q.file))
+        const [presigned, { analyzeLogSegment }] = await Promise.all([s.presignFiles(parsed.route_id, selected.map((q) => q.file)), getLogParser()])
         const segmentAnalyses = await mapLimit(selected, ANALYZE_CONCURRENCY, async (q) => {
           const objectPath = `recordings/${parsed.route_id}/files/${q.file}`
           const bytes = await s.downloadFile(parsed.route_id, q.file, q.entry, presigned.get(objectPath))
@@ -449,7 +451,7 @@ const TOOLS: ToolDefinition[] = [
     handler: async (args, ctx) => {
       const parsed = QUERY_CAN_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
-        const { file, entry, available } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
+        const [{ file, entry, available }, { queryCan }] = await Promise.all([resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type), getLogParser()])
         const bytes = await s.downloadFile(parsed.route_id, file, entry)
         const result = queryCan(bytes, {
           addresses: parsed.addresses,

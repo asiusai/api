@@ -1,6 +1,6 @@
 import { fail } from '../../auth/errors.ts'
 import { DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS, PresignedUrl, StoredObject } from '../../schema/storage.ts'
-import { createHash } from 'node:crypto'
+import { md5Base64 } from './md5.ts'
 
 const textEncoder = new TextEncoder()
 
@@ -30,6 +30,8 @@ export type PresignGetOptions = {
   path: string
 }
 
+export type PutTextResult = { ok: true; etag?: string } | { ok: false }
+
 export type StorageDriver = {
   presignPut(options: PresignPutOptions): Promise<PresignedUrl>
   presignGet(options: PresignGetOptions): Promise<PresignedUrl>
@@ -39,7 +41,7 @@ export type StorageDriver = {
   head(key: string): Promise<Omit<StoredObject, 'owner' | 'path'> | undefined>
   getText(key: string): Promise<string | undefined>
   getTextVersion(key: string): Promise<{ text: string; etag: string; updatedAt?: number; metadata?: Record<string, string> } | undefined>
-  putTextIfMatch(key: string, text: string, etag: string | undefined, metadata?: Record<string, string>): Promise<boolean>
+  putTextIfMatch(key: string, text: string, etag: string | undefined, metadata?: Record<string, string>): Promise<PutTextResult>
   putText(key: string, text: string, contentType?: string): Promise<void>
   delete(key: string): Promise<void>
   deleteMany(keys: string[]): Promise<void>
@@ -323,9 +325,9 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
         contentType: 'application/json',
         condition: { ...(etag === undefined ? { 'if-none-match': '*' } : { 'if-match': etag }), ...Object.fromEntries(Object.entries(metadata ?? {}).map(([name, value]) => [`x-amz-meta-${name}`, value])) },
       })
-      if (response.status === 412 || response.status === 409) return false
+      if (response.status === 412 || response.status === 409) return { ok: false }
       if (!response.ok) throw new Error(`S3 conditional PUT failed: ${response.status}`)
-      return true
+      return { ok: true, etag: response.headers.get('etag') ?? undefined }
     },
     putText: async (key, text, contentType = 'application/json') => {
       const response = await signedFetch('PUT', key, { body: text, contentType })
@@ -343,7 +345,7 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
           .slice(offset, offset + 1000)
           .map((key) => `<Object><Key>${xmlKey(key)}</Key></Object>`)
           .join('')}</Delete>`
-        const response = await signedFetch('POST', '', { query: [['delete', '']], body, contentType: 'application/xml', condition: { 'content-md5': createHash('md5').update(body).digest('base64') } })
+        const response = await signedFetch('POST', '', { query: [['delete', '']], body, contentType: 'application/xml', condition: { 'content-md5': md5Base64(body) } })
         const result = await response.text()
         if (!response.ok || /<Error(?:\s|>)/.test(result)) throw new Error(`S3 batch delete failed: ${response.status}`)
       }

@@ -204,7 +204,7 @@ export class AgentStorageClient {
 
   async listRoutes(limit = 20, cursor?: string) {
     const clamped = Math.max(1, Math.min(50, Math.floor(limit)))
-    const query = new URLSearchParams({ limit: String(clamped), ...(cursor ? { cursor } : {}) })
+    const query = new URLSearchParams({ limit: String(clamped), includeSummary: '1', ...(cursor ? { cursor } : {}) })
     const list = RecordingList.parse(await (await this.request('GET', `/v1/${this.owner}/recordings?${query}`)).json())
     const active = list.recordings.filter((entry) => !entry.deleted && !entry.expired)
     const routes = new Array(active.length)
@@ -214,13 +214,16 @@ export class AgentStorageClient {
         const i = next++
         const entry = active[i]
         try {
-          const detail = await this.getRouteSummary(entry.recordingId)
+          const summary =
+            entry.summary !== undefined || entry.encryptedSummary !== undefined
+              ? await this.openSummary(entry)
+              : (await this.getRouteSummary(entry.recordingId)).summary
           routes[i] = {
             recordingId: entry.recordingId,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
             encrypted: entry.encryption !== NO_ENCRYPTION,
-            summary: detail.summary,
+            summary,
           }
         } catch (error) {
           routes[i] = {

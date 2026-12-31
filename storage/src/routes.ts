@@ -43,6 +43,9 @@ const PageQuery = z.object({
   limit: z.string().optional().describe('Page size (1..100)'),
   cursor: z.string().optional().describe('Opaque pagination cursor from the previous response'),
 })
+const RecordingsListQuery = PageQuery.extend({
+  includeSummary: z.enum(['1']).optional().describe('When set to 1, include each active recording summary inline'),
+})
 
 export const storageRoutes = {
   health: createRoute({
@@ -151,7 +154,7 @@ export const storageRoutes = {
     summary: 'List recordings',
     description: 'Lists recordings for an owner, newest first by `createdAt`, with cursor pagination.',
     security: ASIUS_SIGNATURE_SECURITY,
-    request: { params: AddressParam, query: PageQuery },
+    request: { params: AddressParam, query: RecordingsListQuery },
     responses: { 200: jsonContent(RecordingList, 'Page of recordings'), ...errorResponses(400, 401, 403, 429, 503) },
   }),
 

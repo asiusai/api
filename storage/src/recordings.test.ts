@@ -102,11 +102,21 @@ test('lists recordings newest first with cursors, and deletes keep a tombstone',
     expect(await code(await s.call('DELETE', `${s.base}/recordings/a`, { summary: testSummary('a', 'deleted'), etag: 'stale' }))).toBe('precondition_failed')
     expect((await s.call('DELETE', `${s.base}/recordings/a`, { summary: testSummary('a', 'deleted'), etag: current.etag })).status).toBe(200)
     expect(await code(await s.call('PUT', `${s.base}/recordings/a`, { summary: testSummary('a') }))).toBe('recording_deleted')
-    const listed = (await (await s.call('GET', `${s.base}/recordings`)).json()) as { recordings: { recordingId: string; deleted: boolean }[] }
+    const listed = (await (await s.call('GET', `${s.base}/recordings`)).json()) as { recordings: { recordingId: string; deleted: boolean; summary?: unknown }[] }
     expect(listed.recordings.map((entry) => [entry.recordingId, entry.deleted])).toEqual([
       ['c', false],
       ['a', true],
       ['b', false],
+    ])
+    expect(listed.recordings.every((entry) => entry.summary === undefined)).toBe(true)
+
+    const withSummaries = (await (await s.call('GET', `${s.base}/recordings?includeSummary=1`)).json()) as {
+      recordings: { recordingId: string; deleted: boolean; summary?: { recordingId: string } }[]
+    }
+    expect(withSummaries.recordings.map((entry) => [entry.recordingId, entry.summary?.recordingId ?? null])).toEqual([
+      ['c', 'c'],
+      ['a', null],
+      ['b', 'b'],
     ])
   } finally {
     await s.cleanup()

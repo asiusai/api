@@ -33,10 +33,10 @@ test('owner replaces obsolete grants while enforcing current signatures, revisio
     async putTextIfMatch(key: string, text: string, etag: string | undefined) {
       expect(key).toBe(accessObjectKey(owner.publicKey))
       expect(etag).toBe(stored.etag)
-      if (conflict) return false
+      if (conflict) return { ok: false as const }
       writes++
       stored = { text, etag: `written-${writes}` }
-      return true
+      return { ok: true as const, etag: stored.etag }
     },
   } as StorageDriver
   const handle = createStorageFetch(storage, { isRegistered: async () => true })

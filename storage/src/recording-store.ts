@@ -101,9 +101,14 @@ export const writeSummary = async (storage: StorageDriver, owner: string, record
   }
   const created = current?.metadata?.created ?? String(usage.now())
   const metadata = { recording: recordingId, created, deleted: 'false', ...(body.plain ? { encryption: NO_ENCRYPTION } : {}) }
-  if (!(await usage.writeText(path, body.text, current?.etag, metadata, recordingId, loaded))) {
+  const written = await usage.writeText(path, body.text, current?.etag, metadata, recordingId, loaded)
+  if (!written.ok) {
     const latest = await storage.head(key)
     return fail('precondition_failed', 'Summary changed', latest?.etag ? { etag: latest.etag } : {})
+  }
+  if (written.etag) {
+    await ensureIndexed(storage, owner, recordingId, metadata)
+    return Response.json({ etag: written.etag })
   }
   const [, updated] = await Promise.all([ensureIndexed(storage, owner, recordingId, metadata), storage.head(key)])
   return Response.json({ etag: updated!.etag })

@@ -200,14 +200,14 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
         if (error.code === 'EEXIST') return undefined
         throw error
       })
-      if (!lock) return false
+      if (!lock) return { ok: false }
       const temporary = `${path}.${crypto.randomUUID()}.tmp`
       try {
-        if ((await getTextVersion(key))?.etag !== etag) return false
+        if ((await getTextVersion(key))?.etag !== etag) return { ok: false }
         await writeFile(temporary, text)
         await rename(temporary, path)
         if (metadata) await writeMetadata(key, metadata)
-        return true
+        return { ok: true, etag: createHash('sha256').update(text).digest('hex') }
       } finally {
         await unlink(temporary).catch(() => {})
         await lock.close()

@@ -128,25 +128,30 @@ export class UsageStore {
         state.recordings[id] = { createdAt: this.now(), preserved: false, deleted: info?.metadata?.deleted === 'true' }
       }
     }
-    if (!(await this.storage.putTextIfMatch(usagePath(this.owner), JSON.stringify(state), saved?.etag))) return this.load()
+    const put = await this.storage.putTextIfMatch(usagePath(this.owner), JSON.stringify(state), saved?.etag)
+    if (put.ok && put.etag) return { state, etag: put.etag }
     return this.load()
   }
 
-  private async change<T>(update: (state: Usage) => T, initial?: { state: Usage; etag: string }): Promise<T> {
+  private async changeWithState<T>(update: (state: Usage) => T, initial?: { state: Usage; etag: string }): Promise<{ value: T; loaded?: { state: Usage; etag: string } }> {
     for (let attempt = 0; attempt < 30; attempt++) {
       const { state, etag } = attempt === 0 && initial ? initial : await this.load()
       const value = update(state)
       const text = JSON.stringify(state)
       // Bound control-plane work even for a device sending many tiny files.
       if (sizeOf(text) > 8 * 1024 * 1024) fail('storage_full', 'Storage index is full. Delete old recordings before uploading.')
-      if (await this.storage.putTextIfMatch(usagePath(this.owner), text, etag)) return value
+      const put = await this.storage.putTextIfMatch(usagePath(this.owner), text, etag)
+      if (put.ok) return { value, loaded: put.etag ? { state, etag: put.etag } : undefined }
       await new Promise((resolve) => setTimeout(resolve, Math.min(5 * (attempt + 1), 100)))
     }
     return fail('conflict', 'Storage changed. Please retry.')
   }
 
-  async status(canManage = false) {
-    const { state } = await this.load()
+  private async change<T>(update: (state: Usage) => T, initial?: { state: Usage; etag: string }): Promise<T> {
+    return (await this.changeWithState(update, initial)).value
+  }
+
+  private statusFrom(state: Usage, canManage: boolean) {
     const blocked = state.policy?.blocked === true
     return {
       uploadAllowed: this.allowed && !blocked,
@@ -161,13 +166,18 @@ export class UsageStore {
     }
   }
 
+  async status(canManage = false) {
+    const { state } = await this.load()
+    return this.statusFrom(state, canManage)
+  }
+
   async setPreserved(recordingId: string, preserved: boolean) {
     return this.change((state) => {
       const recording = state.recordings[recordingId]
       if (!recording) return fail('not_found', 'Recording not found')
       if (recording.deleted) return fail('recording_deleted', 'Recording is deleted')
       recording.preserved = preserved
-      return { preserved }
+      return { preserved, status: this.statusFrom(state, true) }
     })
   }
 
@@ -250,13 +260,18 @@ export class UsageStore {
     }
   }
 
+  async loadActive(recordingId: string): Promise<{ state: Usage; etag: string }> {
+    const loaded = await this.load()
+    if (loaded.state.recordings[recordingId]?.deleted) fail('recording_deleted', 'Recording is deleted')
+    return loaded
+  }
+
   async assertActive(recordingId: string) {
-    const { state } = await this.load()
-    if (state.recordings[recordingId]?.deleted) fail('recording_deleted', 'Recording is deleted')
+    await this.loadActive(recordingId)
   }
 
   private async reserve(path: string, pending: Pending, recordingId?: string, initial?: { state: Usage; etag: string }) {
-    return this.change((state) => {
+    return this.changeWithState((state) => {
       if (recordingId && state.recordings[recordingId]?.deleted) return fail('recording_deleted', 'Recording is deleted')
       const object = state.objects[path] ?? { size: 0 }
       if (object.pending) return fail('conflict', 'An upload for this file is pending. Please retry.')
@@ -273,8 +288,14 @@ export class UsageStore {
     }, initial)
   }
 
-  private async settle(path: string, id: string, recordingId?: string) {
-    const actual = await this.storage.head(`${this.owner}/${path}`)
+  private async settle(
+    path: string,
+    id: string,
+    recordingId?: string,
+    knownActual?: { size: number; metadata?: Record<string, string> },
+    initial?: { state: Usage; etag: string },
+  ) {
+    const actual = knownActual ?? (await this.storage.head(`${this.owner}/${path}`))
     await this.change((state) => {
       if (state.objects[path]?.pending?.id !== id) return
       if (actual) {
@@ -284,23 +305,28 @@ export class UsageStore {
       if (recordingId && actual?.metadata?.recording === recordingId && !state.recordings[recordingId]) {
         state.recordings[recordingId] = { createdAt: Number(actual.metadata.created) || this.now(), preserved: false }
       }
-    })
+    }, initial)
   }
 
   // Persist the small server write as an intent. A later request can safely finish
   // the same conditional write after a Worker crash, without releasing bytes early.
   async writeText(path: string, text: string, etag: string | undefined, metadata: Record<string, string>, recordingId: string, initial?: { state: Usage; etag: string }) {
     const loaded = initial ?? (await this.recover(path))
-    const pending = await this.reserve(path, { id: crypto.randomUUID(), size: sizeOf(text), expiresAt: this.now() + 60_000, etag, text, metadata }, recordingId, loaded)
-    const ok = await this.storage.putTextIfMatch(`${this.owner}/${path}`, text, etag, metadata)
-    await this.settle(path, pending.id, path === summaryPath(recordingId) ? recordingId : undefined)
-    return ok
+    const textSize = sizeOf(text)
+    const { value: pending, loaded: afterReserve } = await this.reserve(
+      path,
+      { id: crypto.randomUUID(), size: textSize, expiresAt: this.now() + 60_000, etag, text, metadata },
+      recordingId,
+      loaded,
+    )
+    const put = await this.storage.putTextIfMatch(`${this.owner}/${path}`, text, etag, metadata)
+    await this.settle(path, pending.id, path === summaryPath(recordingId) ? recordingId : undefined, put.ok ? { size: textSize, metadata } : undefined, afterReserve)
+    return put
   }
 
-  async reserveUpload(path: string, size: number, checksum: string, expiresIn: number, existingEtag?: string) {
+  async reserveUpload(path: string, size: number, checksum: string, expiresIn: number, existingEtag?: string, initial?: { state: Usage; etag: string }) {
     this.requireAllowed()
-    const recovered = await this.recover(path)
-    const loaded = recovered ?? (await this.load())
+    const loaded = initial ?? (await this.recover(path)) ?? (await this.load())
     const saved = loaded.state.objects[path]?.pending
     // Exact retries reuse one reservation, including interrupted replacements.
     if (saved?.checksum === checksum && saved.size === size && saved.etag) {
@@ -312,17 +338,23 @@ export class UsageStore {
         return pending
       }, loaded)
     }
-    const pending = await this.reserve(path, { id: crypto.randomUUID(), size: Math.max(size, 36), checksum, expiresAt: this.now() + expiresIn * 1000 + 30_000, etag: existingEtag }, recordingForPath(path), loaded)
+    const { value: pending, loaded: afterReserve } = await this.reserve(
+      path,
+      { id: crypto.randomUUID(), size: Math.max(size, 36), checksum, expiresAt: this.now() + expiresIn * 1000 + 30_000, etag: existingEtag },
+      recordingForPath(path),
+      loaded,
+    )
     let etag = existingEtag
     if (!etag) {
       const key = `${this.owner}/${path}`
       // Every recording PUT uses If-Match, including its first upload. Removing a
       // recording then invalidates outstanding PUTs instead of allowing resurrection.
-      if (!(await this.storage.putTextIfMatch(key, pending.id, undefined, { reservation: pending.id }))) {
-        await this.settle(path, pending.id)
+      const put = await this.storage.putTextIfMatch(key, pending.id, undefined, { reservation: pending.id })
+      if (!put.ok) {
+        await this.settle(path, pending.id, undefined, undefined, afterReserve)
         return fail('conflict', 'The file changed. Please retry.')
       }
-      etag = (await this.storage.head(key))!.etag
+      etag = put.etag ?? (await this.storage.head(key))?.etag
     }
     if (!etag) return fail('unavailable', 'Could not establish the upload precondition. Please retry.')
     return this.change((state) => {
@@ -331,13 +363,13 @@ export class UsageStore {
       if (current?.id !== pending.id) return fail('conflict', 'Upload reservation expired. Please retry.')
       current.etag = etag
       return current
-    })
+    }, afterReserve)
   }
 
-  async complete(path: string, checksum: string) {
-    const { state } = await this.load()
-    const pending = state.objects[path]?.pending
-    if (pending?.checksum === checksum) await this.settle(path, pending.id)
+  async complete(path: string, checksum: string, opts?: { actual?: { size: number; metadata?: Record<string, string> }; initial?: { state: Usage; etag: string } }) {
+    const loaded = opts?.initial ?? (await this.load())
+    const pending = loaded.state.objects[path]?.pending
+    if (pending?.checksum === checksum) await this.settle(path, pending.id, undefined, opts?.actual, loaded)
   }
 
   async recover(path: string): Promise<{ state: Usage; etag: string } | undefined> {
@@ -346,20 +378,20 @@ export class UsageStore {
     if (!pending) return loaded
     const key = `${this.owner}/${path}`
     if (pending.text !== undefined) {
-      await this.storage.putTextIfMatch(key, pending.text, pending.etag, pending.metadata)
-      await this.settle(path, pending.id, pending.metadata?.recording)
+      const put = await this.storage.putTextIfMatch(key, pending.text, pending.etag, pending.metadata)
+      await this.settle(path, pending.id, pending.metadata?.recording, put.ok ? { size: sizeOf(pending.text), metadata: pending.metadata } : undefined, loaded)
       return undefined
     }
     const actual = await this.storage.head(key)
     if (actual && actual.checksumSha256 === pending.checksum && actual.size === pending.size) {
-      await this.settle(path, pending.id)
+      await this.settle(path, pending.id, undefined, actual, loaded)
       return undefined
     } else if (pending.expiresAt <= this.now() && (!actual || actual.metadata?.reservation === pending.id)) {
       // Fence a first-upload placeholder before dropping its reservation. All
       // previously signed requests require its old ETag and can no longer commit.
-      if (actual && !(await this.storage.putTextIfMatch(key, crypto.randomUUID(), actual.etag, { reservation: pending.id }))) return undefined
+      if (actual && !(await this.storage.putTextIfMatch(key, crypto.randomUUID(), actual.etag, { reservation: pending.id })).ok) return undefined
       if (actual) await this.storage.delete(key)
-      await this.settle(path, pending.id)
+      await this.settle(path, pending.id, undefined, undefined, loaded)
       return undefined
     }
     // A failed replacement keeps its reservation and original recording. An exact
@@ -397,7 +429,7 @@ export class UsageStore {
     if (current && current.metadata?.deleted !== 'true') {
       const plain: Record<string, string> = deletion?.plain && selected.text ? { encryption: NO_ENCRYPTION } : {}
       const created: Record<string, string> = current.metadata?.created ? { created: current.metadata.created } : {}
-      if (!(await this.storage.putTextIfMatch(key, selected.text, current.etag, { recording: recordingId, ...created, deleted: 'true', expired: String(!selected.text), ...plain }))) return false
+      if (!(await this.storage.putTextIfMatch(key, selected.text, current.etag, { recording: recordingId, ...created, deleted: 'true', expired: String(!selected.text), ...plain })).ok) return false
     }
     const removed = [...(await this.storage.list(`${this.owner}/${filesPrefix(recordingId)}`)).map((object) => object.key), `${this.owner}/${publicationPath(recordingId)}`]
     await this.storage.deleteMany(removed)
@@ -445,7 +477,7 @@ export class UsageStore {
         if (!state.objects[path]?.pending) state.objects[path] = { size: object.size }
       }
       for (const [path, object] of Object.entries(state.objects)) if (!object.pending && !found.has(path)) delete state.objects[path]
-      if (await this.storage.putTextIfMatch(usagePath(this.owner), JSON.stringify(state), etag)) return
+      if ((await this.storage.putTextIfMatch(usagePath(this.owner), JSON.stringify(state), etag)).ok) return
     }
     throw new Error(`Storage reconciliation remained busy for ${this.owner}`)
   }

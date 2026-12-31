@@ -271,9 +271,9 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     }
     const value = publication.enabled ? { ...publication, ...summaryFields(recording.stored) } : { enabled: false, files: [] }
     const path = publicationPath(id)
-    await usage.recover(path)
+    const loaded = await usage.recover(path)
     const previous = await storage.head(`${owner}/${path}`)
-    if (!(await usage.writeText(path, JSON.stringify(value), previous?.etag, {}, id))) return fail('conflict', 'Publication changed. Please retry.')
+    if (!(await usage.writeText(path, JSON.stringify(value), previous?.etag, {}, id, loaded)).ok) return fail('conflict', 'Publication changed. Please retry.')
     return json({ enabled: value.enabled, fileCount: fileCount(value.files), canManage: true })
   }
 
@@ -282,17 +282,21 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     usage.requireAllowed()
     const request = parsed(PresignUploadRequest, auth.json, 'Invalid upload request')
     const { recordingId: id, file } = parseFilePath(request.path)!
-    const [, summary] = await Promise.all([usage.assertActive(id), requireClaim(storage, owner, id)])
-    // A recording uses one encryption mode, fixed by its first summary.
-    if (isPlain(summary.metadata) !== (request.encryption === NO_ENCRYPTION)) return fail('encryption_mismatch', 'File encryption does not match the recording')
     if (!validSize(request, file)) return fail('bad_request', 'Invalid file size')
     const key = `${owner}/${request.path}`
-    await usage.recover(request.path)
+    const [recovered, summary] = await Promise.all([usage.recover(request.path), requireClaim(storage, owner, id)])
+    if (recovered) {
+      if (recovered.state.recordings[id]?.deleted) fail('recording_deleted', 'Recording is deleted')
+    } else {
+      await usage.assertActive(id)
+    }
+    // A recording uses one encryption mode, fixed by its first summary.
+    if (isPlain(summary.metadata) !== (request.encryption === NO_ENCRYPTION)) return fail('encryption_mismatch', 'File encryption does not match the recording')
     const existing = await storage.head(key)
     if (!existing && (await storage.listPage(filesKeyPrefix(owner, id), MAX_RECORDING_FILES)).objects.length >= MAX_RECORDING_FILES) return fail('bad_request', `A recording has at most ${MAX_RECORDING_FILES} files`)
     if (existing && !existing.metadata?.reservation) {
       if (existing.checksumSha256 === request.checksumSha256 && existing.size === request.contentLength) {
-        await usage.complete(request.path, request.checksumSha256)
+        await usage.complete(request.path, request.checksumSha256, { actual: existing, initial: recovered })
         return json({ uploaded: true })
       }
       if (!request.replaceChecksumSha256) return fail('conflict', 'Stored files are immutable without a replacement checksum')
@@ -301,7 +305,7 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
       return fail('precondition_failed', 'The file to replace no longer exists')
     }
     const expiresIn = Math.min(request.expiresIn ?? DEFAULT_PRESIGN_EXPIRES_SECONDS, MAX_PRESIGN_EXPIRES_SECONDS)
-    const reservation = await usage.reserveUpload(request.path, request.contentLength, request.checksumSha256, expiresIn, existing?.etag)
+    const reservation = await usage.reserveUpload(request.path, request.contentLength, request.checksumSha256, expiresIn, existing?.etag, recovered)
     return json(
       await storage.presignPut({
         key,
@@ -326,16 +330,24 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     requireOwner(auth, owner)
     const body = parsed(CompleteUploadRequest, auth.json, 'Invalid upload completion')
     const { recordingId: id } = parseFilePath(body.path)!
-    const [, , object] = await Promise.all([usage.assertActive(id), requireClaim(storage, owner, id), storage.head(`${owner}/${body.path}`)])
+    const [loaded, , object] = await Promise.all([usage.loadActive(id), requireClaim(storage, owner, id), storage.head(`${owner}/${body.path}`)])
     if (!object || object.checksumSha256 !== body.checksumSha256) return fail('conflict', 'The uploaded file does not match')
-    await usage.complete(body.path, body.checksumSha256)
+    await usage.complete(body.path, body.checksumSha256, { actual: object, initial: loaded })
     return json({ path: body.path })
   }
 
   const listRecordings = async (owner: string, url: URL) => {
+    const includeSummary = url.searchParams.get('includeSummary') === '1'
     const page = await storage.listPage(indexPrefix(owner), pageLimit(url, 20), url.searchParams.get('cursor') || undefined)
     const recordings = await mapLimit(page.objects, 16, async (object) => {
       const id = recordingFromIndex(object.key)
+      if (includeSummary) {
+        const stored = await claim(storage, owner, id)
+        if (!stored) return undefined
+        const updatedAt = stored.updatedAt ?? (await storage.head(summaryKey(owner, id)))?.updatedAt ?? 0
+        const entry = entryOf(id, { updatedAt, etag: stored.etag, metadata: stored.metadata })
+        return entry.deleted || entry.expired ? entry : { ...entry, ...summaryFields(stored) }
+      }
       const info = await storage.head(summaryKey(owner, id))
       return info && info.metadata?.recording === id ? entryOf(id, info) : undefined
     })
@@ -376,7 +388,7 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     // Replacement needs the stored revision, not the grants of an older key format.
     const current = stored ? AccessDocument.pick({ owner: true, version: true }).parse(JSON.parse(stored.text)) : undefined
     if (current && access.version <= current.version) return fail('conflict', 'The access document version must increase')
-    if (!(await storage.putTextIfMatch(key, JSON.stringify(access), stored?.etag))) return fail('conflict', 'The access document changed. Reload before retrying.')
+    if (!(await storage.putTextIfMatch(key, JSON.stringify(access), stored?.etag)).ok) return fail('conflict', 'The access document changed. Reload before retrying.')
     return json(access)
   }
 
@@ -407,10 +419,10 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     }
 
     const claims = await verifyRequest(request, body, { audience: baseUrl(url), replay, now: (options.now ?? Date.now)() })
-    await limited(options.identityLimiter, claims.identity)
+    const [, isRegistered] = await Promise.all([limited(options.identityLimiter, claims.identity), registered(owner)])
     const value = parseBody()
     const auth: Auth = { identity: claims.identity, json: value }
-    if (!(await registered(owner))) return fail('registration_required', 'Connect over Bluetooth and enable Asius services in the app.')
+    if (!isRegistered) return fail('registration_required', 'Connect over Bluetooth and enable Asius services in the app.')
     const usage = new UsageStore(storage, owner, { ...options, registered: true })
     if (route === '/access') {
       if (method === 'GET') {
@@ -468,8 +480,8 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
       await requireManage(storage, owner, auth)
       const { preserved } = parsed(PreservationWrite, auth.json, 'Invalid preservation')
       await requireClaim(storage, owner, id)
-      await usage.setPreserved(id, preserved)
-      return json(await usage.status(true))
+      const { status } = await usage.setPreserved(id, preserved)
+      return json(status)
     }
     if (sub === '/publication') {
       if (method === 'PUT') return putPublication(owner, id, auth, usage)

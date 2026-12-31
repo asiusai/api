@@ -11,10 +11,21 @@ const STATUS_PROTOCOL = 1
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 
-const toBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+const toBuffer = (bytes: Uint8Array): ArrayBuffer =>
+  bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+    ? bytes.buffer
+    : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer)
 const digest384 = async (value: unknown) => new Uint8Array(await crypto.subtle.digest('SHA-384', toBuffer(encoder.encode(canonicalJSON(value)))))
 const unsigned = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).filter(([k]) => k !== 'sig'))
-const dataHeader = (message: Record<string, unknown>) => Object.fromEntries(['v', 'type', 'from', 'to', 'transport', 'sid', 'n'].map((k) => [k, message[k]]))
+const dataHeader = (message: Record<string, unknown>) => ({
+  v: message.v,
+  type: message.type,
+  from: message.from,
+  to: message.to,
+  transport: message.transport,
+  sid: message.sid,
+  n: message.n,
+})
 
 function messageNonce(counter: number): Uint8Array {
   if (!Number.isInteger(counter) || counter < 1 || counter >= 1 << 20) throw new Error('Invalid message counter')
@@ -46,9 +57,14 @@ class StatusReceiver {
     if (keyBytes.length !== 32 || macBytes.length !== 32 || !Number.isInteger(after) || !Number.isFinite(expires) || expires <= 0) {
       throw new Error('Invalid status key')
     }
-    const key = await crypto.subtle.importKey('raw', toBuffer(keyBytes), 'AES-GCM', false, ['decrypt'])
-    const mac = await crypto.subtle.importKey('raw', toBuffer(macBytes), { name: 'HMAC', hash: 'SHA-384' }, false, ['sign'])
-    return new StatusReceiver(epoch, after, now + expires * 1000, key, mac)
+    try {
+      const key = await crypto.subtle.importKey('raw', toBuffer(keyBytes), 'AES-GCM', false, ['decrypt'])
+      const mac = await crypto.subtle.importKey('raw', toBuffer(macBytes), { name: 'HMAC', hash: 'SHA-384' }, false, ['sign'])
+      return new StatusReceiver(epoch, after, now + expires * 1000, key, mac)
+    } finally {
+      keyBytes.fill(0)
+      macBytes.fill(0)
+    }
   }
 
   async receive(message: Record<string, unknown>, now: number): Promise<string> {
@@ -137,19 +153,25 @@ class AgentSession {
       ) {
         throw new Error('Invalid handshake welcome')
       }
+      const unsignedWelcome = unsigned(message)
       const valid = await verifyMLDSA65(
         fromBase64Url(message.sig),
-        encoder.encode(`asius-session-xwing-v1\n${canonicalJSON(unsigned(message))}`),
+        encoder.encode(`asius-session-xwing-v1\n${canonicalJSON(unsignedWelcome)}`),
         this.peer,
         message.key,
       )
       if (!valid) throw new Error('Invalid device handshake signature')
-      if (message.hello !== toBase64Url(await digest384(unsigned(this.pending.hello)))) throw new Error('Handshake hello digest mismatch')
+      const unsignedHello = unsigned(this.pending.hello)
+      if (message.hello !== toBase64Url(await digest384(unsignedHello))) throw new Error('Handshake hello digest mismatch')
       const shared = xwing.decapsulate(fromBase64Url(message.kem), this.pending.secretKey)
       this.pending.secretKey.fill(0)
-      const salt = await digest384([unsigned(this.pending.hello), unsigned(message)])
-      const material = await crypto.subtle.importKey('raw', toBuffer(shared), 'HKDF', false, ['deriveKey'])
-      shared.fill(0)
+      let material: CryptoKey
+      try {
+        material = await crypto.subtle.importKey('raw', toBuffer(shared), 'HKDF', false, ['deriveKey'])
+      } finally {
+        shared.fill(0)
+      }
+      const salt = await digest384([unsignedHello, unsignedWelcome])
       const derive = (dir: string) =>
         crypto.subtle.deriveKey(
           { name: 'HKDF', hash: 'SHA-384', salt: toBuffer(salt), info: encoder.encode(`asius-session-xwing-v1:${dir}`) },
@@ -311,7 +333,7 @@ export class AgentDeviceClient {
   private nextRpcId = 1
   private pendingRpcs = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
   private liveState?: Record<string, unknown>
-  private liveWaiters: ((state: Record<string, unknown>) => void)[] = []
+  private liveWaiters: { resolve: (state: Record<string, unknown>) => void; reject: (error: Error) => void }[] = []
   private closed = false
 
   constructor(
@@ -442,7 +464,7 @@ export class AgentDeviceClient {
         this.liveState = payload
       }
       if (this.liveState) {
-        for (const waiter of this.liveWaiters.splice(0)) waiter(this.liveState)
+        for (const waiter of this.liveWaiters.splice(0)) waiter.resolve(this.liveState)
       }
     }
   }
@@ -479,22 +501,30 @@ export class AgentDeviceClient {
 
   async getLiveState(timeoutMs = 5_000): Promise<Record<string, unknown>> {
     if (this.liveState) return this.liveState
+    if (this.closed) throw new Error('Device session is closed')
     return await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const waiter = {
+        resolve: (state: Record<string, unknown>) => {
+          clearTimeout(timer)
+          resolve(state)
+        },
+        reject: (error: Error) => {
+          clearTimeout(timer)
+          reject(error)
+        },
+      }
       const timer = setTimeout(() => {
-        this.liveWaiters = this.liveWaiters.filter((fn) => fn !== onState)
+        this.liveWaiters = this.liveWaiters.filter((entry) => entry !== waiter)
         reject(new Error('Timed out waiting for device live state'))
       }, timeoutMs)
-      const onState = (state: Record<string, unknown>) => {
-        clearTimeout(timer)
-        resolve(state)
-      }
-      this.liveWaiters.push(onState)
+      this.liveWaiters.push(waiter)
     })
   }
 
   private failAll(error: Error) {
     for (const pending of this.pendingRpcs.values()) pending.reject(error)
     this.pendingRpcs.clear()
+    for (const waiter of this.liveWaiters.splice(0)) waiter.reject(error)
   }
 
   close() {

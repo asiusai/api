@@ -105,6 +105,7 @@ function cleanParamError(error: DeviceRpcError): string {
 
 const MAX_MCP_BODY_BYTES = 256 * 1024
 const ANALYZE_CONCURRENCY = 2
+const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 
 async function mapLimit<T, R>(items: T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
@@ -345,8 +346,10 @@ const TOOLS: ToolDefinition[] = [
         if (parsed.segments && selected.length === 0) {
           throw new Error(`Requested segment(s) [${parsed.segments.join(', ')}] not uploaded for route ${parsed.route_id}. Available uploaded qlog segments: [${availableSegments.join(', ')}].`)
         }
+        const presigned = await s.presignFiles(parsed.route_id, selected.map((q) => q.file))
         const segmentAnalyses = await mapLimit(selected, ANALYZE_CONCURRENCY, async (q) => {
-          const bytes = await s.downloadFile(parsed.route_id, q.file, q.entry)
+          const objectPath = `recordings/${parsed.route_id}/files/${q.file}`
+          const bytes = await s.downloadFile(parsed.route_id, q.file, q.entry, presigned.get(objectPath))
           return { segment: q.segment, file: q.file, ...analyzeLogSegment(bytes) }
         })
         return {
@@ -744,7 +747,7 @@ const TOOLS: ToolDefinition[] = [
     },
     handler: async (args, ctx) => {
       const { path, content } = z.object({ path: z.string().min(1), content: z.string() }).strict().parse(args)
-      if (new TextEncoder().encode(content).byteLength > MAX_SINGLE_CALL_BYTES) {
+      if (textEncoder.encode(content).byteLength > MAX_SINGLE_CALL_BYTES) {
         throw new Error('File content exceeds 128 KiB single-call limit; use edit_file or run_command for larger files')
       }
       return await ctx.withDevice((d) => d.call('writeFile', { path, content }))

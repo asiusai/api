@@ -8,6 +8,7 @@ import {
   DownloadUrls,
   EncryptedObjectHeader,
   NO_ENCRYPTION,
+  type PresignedUrl,
   Recording,
   RecordingFileList,
   RecordingList,
@@ -111,8 +112,7 @@ export async function resolveStorageOrigin(device: string, registry: DurableObje
 
 export class AgentStorageClient {
   private accessPromise?: Promise<AccessDocument>
-  private folderKeys = new Map<string, Uint8Array>()
-  private folderHkdfKeys = new Map<string, CryptoKey>()
+  private folderHkdfKeyPromises = new Map<string, Promise<CryptoKey>>()
 
   constructor(
     readonly baseUrl: string,
@@ -174,18 +174,26 @@ export class AgentStorageClient {
     }
   }
 
-  private async folderHkdfKey(keyId: string): Promise<CryptoKey> {
-    const cached = this.folderHkdfKeys.get(keyId)
+  private folderHkdfKey(keyId: string): Promise<CryptoKey> {
+    const cached = this.folderHkdfKeyPromises.get(keyId)
     if (cached) return cached
-    const doc = await this.getAccess()
-    const keyEntry = doc.keys.find((k) => k.id === keyId)
-    const grant = keyEntry?.grants.find((g) => g.to === this.identity.publicKey)
-    if (!grant) throw new Error(`This agent does not have storage decryption access for key ${keyId}`)
-    const raw = await unwrapGrant(grant, this.owner, this.identity)
-    this.folderKeys.set(keyId, raw)
-    const hkdfKey = await crypto.subtle.importKey('raw', arrayBuffer(raw), 'HKDF', false, ['deriveKey'])
-    this.folderHkdfKeys.set(keyId, hkdfKey)
-    return hkdfKey
+    const promise = (async () => {
+      const doc = await this.getAccess()
+      const keyEntry = doc.keys.find((k) => k.id === keyId)
+      const grant = keyEntry?.grants.find((g) => g.to === this.identity.publicKey)
+      if (!grant) throw new Error(`This agent does not have storage decryption access for key ${keyId}`)
+      const raw = await unwrapGrant(grant, this.owner, this.identity)
+      try {
+        return await crypto.subtle.importKey('raw', arrayBuffer(raw), 'HKDF', false, ['deriveKey'])
+      } finally {
+        raw.fill(0)
+      }
+    })().catch((error) => {
+      this.folderHkdfKeyPromises.delete(keyId)
+      throw error
+    })
+    this.folderHkdfKeyPromises.set(keyId, promise)
+    return promise
   }
 
   private async openSummary(entry: { recordingId: string; encryption?: string; summary?: RecordingSummary; encryptedSummary?: string }): Promise<RecordingSummary | null> {
@@ -254,10 +262,16 @@ export class AgentStorageClient {
     return files
   }
 
-  async downloadFile(recordingId: string, file: string, expected?: { encryption?: string; checksumSha256?: string }): Promise<Uint8Array> {
+  async presignFiles(recordingId: string, files: string[]): Promise<Map<string, PresignedUrl>> {
+    if (!files.length) return new Map()
+    const paths = files.map((file) => `recordings/${recordingId}/files/${file}`)
+    const urls = DownloadUrls.parse(await (await this.request('POST', `/v1/${this.owner}/downloads/presign`, { paths })).json())
+    return new Map(urls.urls.map((entry) => [entry.path, entry]))
+  }
+
+  async downloadFile(recordingId: string, file: string, expected?: { encryption?: string; checksumSha256?: string }, presigned?: PresignedUrl): Promise<Uint8Array> {
     const objectPath = `recordings/${recordingId}/files/${file}`
-    const urls = DownloadUrls.parse(await (await this.request('POST', `/v1/${this.owner}/downloads/presign`, { paths: [objectPath] })).json())
-    const entry = urls.urls[0]
+    const entry = presigned ?? (await this.presignFiles(recordingId, [file])).get(objectPath)
     if (!entry) throw new Error(`File not found: ${file}`)
     const doFetch = this.fetchImpl
     const response = await doFetch(entry.url, { method: entry.method, headers: entry.headers })
@@ -277,9 +291,7 @@ export class AgentStorageClient {
   }
 
   close() {
-    for (const key of this.folderKeys.values()) key.fill(0)
-    this.folderKeys.clear()
-    this.folderHkdfKeys.clear()
+    this.folderHkdfKeyPromises.clear()
   }
 }
 

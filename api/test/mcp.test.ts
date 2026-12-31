@@ -665,6 +665,79 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
     expect(seg1Query.records[0].t).toBe(0)
     expect(seg1Query.unknownServices).toEqual(['notAService'])
   })
+
+  test('analyze_route batches presign requests across multiple segments into a single call', async () => {
+    const { env } = testEnv()
+    const deviceSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const deviceId = deriveAgentIdentity(deviceSeed)
+    const agentSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const token = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey, storageHost: 'https://storage.test' })
+    const logBytes = buildSampleLog()
+    const logSha = await sha256Base64Url(logBytes)
+    const presignBatches: string[][] = []
+
+    const fakeFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === `/v1/${deviceId.publicKey}/recordings/route_multi`) {
+        return Response.json({
+          recordingId: 'route_multi',
+          createdAt: 1,
+          updatedAt: 1,
+          etag: 'e1',
+          deleted: false,
+          expired: false,
+          encryption: 'none',
+          summary: { v: 1, recordingId: 'route_multi', program: 'openpilot', status: 'complete', startTime: 1700000000000, durationSeconds: 180 },
+        })
+      }
+      if (url.pathname === `/v1/${deviceId.publicKey}/recordings/route_multi/files`) {
+        return Response.json({
+          files: [0, 1, 2].map((seg) => ({
+            path: `recordings/route_multi/files/${seg}/qlog`,
+            file: `${seg}/qlog`,
+            contentType: 'application/octet-stream',
+            plaintextLength: logBytes.byteLength,
+            storedLength: logBytes.byteLength,
+            checksumSha256: logSha,
+            uploadedAt: 1,
+            encryption: 'none',
+          })),
+          cursor: null,
+        })
+      }
+      if (url.pathname === `/v1/${deviceId.publicKey}/downloads/presign`) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { paths: string[] }
+        presignBatches.push(body.paths)
+        return Response.json({
+          urls: body.paths.map((path) => ({ method: 'GET', url: `https://storage.test/blob/${path}`, headers: {}, expiresAt: Date.now() + 60_000, path })),
+        })
+      }
+      if (url.pathname.startsWith('/blob/')) return new Response(logBytes as BodyInit)
+      return new Response('not found', { status: 404 })
+    }
+
+    const res = await mcpRequest(
+      new Request('https://api.asius.ai/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'analyze_route', arguments: { route_id: 'route_multi' } } }),
+      }),
+      env,
+      { fetchImpl: fakeFetch as typeof fetch },
+    )
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { result: { isError: boolean; content: { text: string }[] } }
+    expect(body.result.isError).toBe(false)
+    const parsed = JSON.parse(body.result.content[0].text) as { analyzedSegments: number }
+    expect(parsed.analyzedSegments).toBe(3)
+    expect(presignBatches).toEqual([
+      [
+        'recordings/route_multi/files/0/qlog',
+        'recordings/route_multi/files/1/qlog',
+        'recordings/route_multi/files/2/qlog',
+      ],
+    ])
+  })
 })
 
 export { relayChallenge }

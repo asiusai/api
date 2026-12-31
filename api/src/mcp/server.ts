@@ -179,6 +179,89 @@ async function resolveLogFile(storage: AgentStorageClient, routeId: string, segm
   return { file: match.file, entry: match, files, available: availableLogTypes(files, segment) }
 }
 
+const LIST_ROUTES_ARGS = z.object({ limit: z.number().int().min(1).max(50).optional(), cursor: z.string().max(256).optional() }).strict()
+const GET_ROUTE_ARGS = z.object({ route_id: z.string().min(1).max(64) }).strict()
+const LIST_LOG_SERVICES_ARGS = z
+  .object({ route_id: z.string().min(1).max(64), segment: z.number().int().min(0), log_type: z.enum(['qlog', 'rlog']).optional() })
+  .strict()
+const QUERY_LOG_ARGS = z
+  .object({
+    route_id: z.string().min(1).max(64),
+    segment: z.number().int().min(0),
+    services: z.array(z.string().min(1).max(64)).min(1).max(8),
+    log_type: z.enum(['qlog', 'rlog']).optional(),
+    start_sec: z.number().min(0).optional(),
+    end_sec: z.number().min(0).optional(),
+    sample_hz: z.number().positive().optional(),
+    fields: z.array(z.string().min(1).max(64)).max(32).optional(),
+    limit: z.number().int().min(1).max(250).optional(),
+    include_empty: z.boolean().optional(),
+  })
+  .strict()
+const ANALYZE_ROUTE_ARGS = z
+  .object({ route_id: z.string().min(1).max(64), segments: z.array(z.number().int().min(0)).min(1).max(10).optional() })
+  .strict()
+const QUERY_CAN_ARGS = z
+  .object({
+    route_id: z.string().min(1).max(64),
+    segment: z.number().int().min(0),
+    addresses: z.array(z.number().int().min(0)).max(64).optional(),
+    bus: z.number().int().min(0).optional(),
+    log_type: z.enum(['qlog', 'rlog']).optional(),
+    start_sec: z.number().min(0).optional(),
+    end_sec: z.number().min(0).optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+  })
+  .strict()
+const EMPTY_ARGS = z.object({}).strict()
+const GET_PARAMS_ARGS = z.object({ names: z.array(z.string().min(1)).min(1).max(256).optional(), include_null: z.boolean().optional() }).strict()
+const GET_SETTINGS_ARGS = z.object({ names: z.array(z.string().min(1)).min(1).optional() }).strict()
+const GET_NETWORK_STATE_ARGS = z.object({ scan: z.boolean().optional(), all_networks: z.boolean().optional() }).strict()
+const GET_CEREAL_MESSAGE_ARGS = z.object({ service: z.string().min(1).max(64), timeout_ms: z.number().int().min(100).max(10000).optional() }).strict()
+const SET_NAVIGATION_ARGS = z
+  .object({
+    destination: z
+      .object({
+        latitude: z.number().min(-90).max(90),
+        longitude: z.number().min(-180).max(180),
+        name: z.string().min(1).max(256),
+        address: z.string().max(1024),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict()
+const REQUEST_ROUTE_UPLOAD_ARGS = z.object({ paths: z.array(z.string().min(1).max(256)).min(1).max(256) }).strict()
+const SET_PARAMS_ARGS = z.object({ params: z.record(z.string().min(1), z.unknown()) }).strict()
+const SET_SETTINGS_ARGS = z.object({ settings: z.record(z.string().min(1), z.unknown()) }).strict()
+const LIST_FILES_ARGS = z
+  .object({ path: z.string().min(1), max_entries: z.number().int().min(1).max(1000).optional(), offset: z.number().int().min(0).optional() })
+  .strict()
+const READ_FILE_ARGS = z
+  .object({
+    path: z.string().min(1),
+    start_line: z.number().int().min(1).optional(),
+    end_line: z.number().int().min(1).optional(),
+    max_bytes: z.number().int().min(1024).max(MAX_SINGLE_CALL_BYTES).optional(),
+  })
+  .strict()
+const WRITE_FILE_ARGS = z.object({ path: z.string().min(1), content: z.string() }).strict()
+const EDIT_FILE_ARGS = z
+  .object({ path: z.string().min(1), old_text: z.string().min(1), new_text: z.string(), replace_all: z.boolean().optional() })
+  .strict()
+const SEARCH_FILES_ARGS = z.object({ path: z.string().min(1), query: z.string().min(1), max_matches: z.number().int().min(1).max(200).optional() }).strict()
+const RUN_COMMAND_ARGS = z
+  .object({
+    command: z.string().min(1),
+    cwd: z.string().min(1).optional(),
+    timeout_ms: z.number().int().min(100).max(120000).optional(),
+    max_output_bytes: z.number().int().min(1024).max(MAX_SINGLE_CALL_BYTES).optional(),
+  })
+  .strict()
+const START_COMMAND_ARGS = z.object({ command: z.string().min(1), cwd: z.string().min(1).optional() }).strict()
+const POLL_COMMAND_ARGS = z.object({ session_id: z.string().min(1), max_bytes: z.number().int().min(1024).max(MAX_SINGLE_CALL_BYTES).optional() }).strict()
+const STOP_COMMAND_ARGS = z.object({ session_id: z.string().min(1) }).strict()
+
 const TOOLS: ToolDefinition[] = [
   // --- Storage / Routes / Log parsing ---
   {
@@ -195,7 +278,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z.object({ limit: z.number().int().min(1).max(50).optional(), cursor: z.string().max(256).optional() }).strict().parse(args)
+      const parsed = LIST_ROUTES_ARGS.parse(args)
       const listed = await ctx.withStorage((s) => s.listRoutes(parsed.limit ?? 10, parsed.cursor))
       return {
         cursor: listed.cursor,
@@ -223,7 +306,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { route_id } = z.object({ route_id: z.string().min(1).max(64) }).strict().parse(args)
+      const { route_id } = GET_ROUTE_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
         const [summary, files] = await Promise.all([s.getRouteSummary(route_id), s.listRouteFiles(route_id)])
         return { ...summary, uploadedFiles: files.map((f) => ({ file: f.file, size: f.plaintextLength, uploadedAt: f.uploadedAt })) }
@@ -246,10 +329,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { route_id, segment, log_type } = z
-        .object({ route_id: z.string().min(1).max(64), segment: z.number().int().min(0), log_type: z.enum(['qlog', 'rlog']).optional() })
-        .strict()
-        .parse(args)
+      const { route_id, segment, log_type } = LIST_LOG_SERVICES_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
         const { file, entry, available } = await resolveLogFile(s, route_id, segment, log_type)
         const bytes = await s.downloadFile(route_id, file, entry)
@@ -280,21 +360,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z
-        .object({
-          route_id: z.string().min(1).max(64),
-          segment: z.number().int().min(0),
-          services: z.array(z.string().min(1).max(64)).min(1).max(8),
-          log_type: z.enum(['qlog', 'rlog']).optional(),
-          start_sec: z.number().min(0).optional(),
-          end_sec: z.number().min(0).optional(),
-          sample_hz: z.number().positive().optional(),
-          fields: z.array(z.string().min(1).max(64)).max(32).optional(),
-          limit: z.number().int().min(1).max(250).optional(),
-          include_empty: z.boolean().optional(),
-        })
-        .strict()
-        .parse(args)
+      const parsed = QUERY_LOG_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
         const { file, entry } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
         const bytes = await s.downloadFile(parsed.route_id, file, entry)
@@ -330,10 +396,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z
-        .object({ route_id: z.string().min(1).max(64), segments: z.array(z.number().int().min(0)).min(1).max(10).optional() })
-        .strict()
-        .parse(args)
+      const parsed = ANALYZE_ROUTE_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
         const [summary, files] = await Promise.all([s.getRouteSummary(parsed.route_id), s.listRouteFiles(parsed.route_id)])
         const qlogs = files
@@ -384,19 +447,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z
-        .object({
-          route_id: z.string().min(1).max(64),
-          segment: z.number().int().min(0),
-          addresses: z.array(z.number().int().min(0)).max(64).optional(),
-          bus: z.number().int().min(0).optional(),
-          log_type: z.enum(['qlog', 'rlog']).optional(),
-          start_sec: z.number().min(0).optional(),
-          end_sec: z.number().min(0).optional(),
-          limit: z.number().int().min(1).max(500).optional(),
-        })
-        .strict()
-        .parse(args)
+      const parsed = QUERY_CAN_ARGS.parse(args)
       return await ctx.withStorage(async (s) => {
         const { file, entry, available } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
         const bytes = await s.downloadFile(parsed.route_id, file, entry)
@@ -431,7 +482,7 @@ const TOOLS: ToolDefinition[] = [
     annotations: { title: 'Get device live state', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     handler: async (args, ctx) => {
-      z.object({}).strict().parse(args)
+      EMPTY_ARGS.parse(args)
       return await ctx.withDevice(async (device) => {
         let liveStateError: string | undefined
         const [capabilities, liveState] = await Promise.all([
@@ -459,10 +510,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { names, include_null } = z
-        .object({ names: z.array(z.string().min(1)).min(1).max(256).optional(), include_null: z.boolean().optional() })
-        .strict()
-        .parse(args)
+      const { names, include_null } = GET_PARAMS_ARGS.parse(args)
       try {
         const result = (await ctx.withDevice((d) => d.call<Record<string, unknown>>('getParams', names ? { names } : {}))) ?? {}
         if (names) return result
@@ -499,7 +547,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { names } = z.object({ names: z.array(z.string().min(1)).min(1).optional() }).strict().parse(args)
+      const { names } = GET_SETTINGS_ARGS.parse(args)
       if (names) {
         const bad = names.filter((n) => !(READABLE_VAMOS_SETTINGS as readonly string[]).includes(n))
         if (bad.length) throw new Error(`Unknown VamOS setting(s): ${bad.join(', ')}. Valid readable settings: ${READABLE_VAMOS_SETTINGS.join(', ')}.`)
@@ -521,7 +569,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { scan, all_networks } = z.object({ scan: z.boolean().optional(), all_networks: z.boolean().optional() }).strict().parse(args)
+      const { scan, all_networks } = GET_NETWORK_STATE_ARGS.parse(args)
       const state = (await ctx.withDevice((d) => d.call<Record<string, unknown>>('getNetworkState', scan !== undefined ? { scan } : {}))) ?? {}
       if (!all_networks && Array.isArray(state.networks) && state.networks.length > 15) {
         return { ...state, totalNetworks: state.networks.length, networks: state.networks.slice(0, 15), networksTruncated: true }
@@ -544,7 +592,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { service, timeout_ms } = z.object({ service: z.string().min(1).max(64), timeout_ms: z.number().int().min(100).max(10000).optional() }).strict().parse(args)
+      const { service, timeout_ms } = GET_CEREAL_MESSAGE_ARGS.parse(args)
       try {
         return await ctx.withDevice((d) => d.call('getMessage', { service, ...(timeout_ms ? { timeout: timeout_ms } : {}) }))
       } catch (error) {
@@ -582,20 +630,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z
-        .object({
-          destination: z
-            .object({
-              latitude: z.number().min(-90).max(90),
-              longitude: z.number().min(-180).max(180),
-              name: z.string().min(1).max(256),
-              address: z.string().max(1024),
-            })
-            .strict()
-            .nullable(),
-        })
-        .strict()
-        .parse(args)
+      const parsed = SET_NAVIGATION_ARGS.parse(args)
       await ctx.withDevice((d) => d.call('setNavigationDestination', { destination: parsed.destination }))
       return parsed.destination ? { ok: true, destination: parsed.destination } : { ok: true, cleared: true }
     },
@@ -614,7 +649,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { paths } = z.object({ paths: z.array(z.string().min(1).max(256)).min(1).max(256) }).strict().parse(args)
+      const { paths } = REQUEST_ROUTE_UPLOAD_ARGS.parse(args)
       return await ctx.withDevice((d) => d.call('requestRouteUpload', { paths }))
     },
   },
@@ -634,7 +669,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { params } = z.object({ params: z.record(z.string().min(1), z.unknown()) }).strict().parse(args)
+      const { params } = SET_PARAMS_ARGS.parse(args)
       const keys = Object.keys(params)
       if (!keys.length) throw new Error('params must contain at least one parameter name')
       try {
@@ -660,7 +695,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { settings } = z.object({ settings: z.record(z.string().min(1), z.unknown()) }).strict().parse(args)
+      const { settings } = SET_SETTINGS_ARGS.parse(args)
       const keys = Object.keys(settings)
       if (!keys.length) throw new Error('settings must contain at least one key')
       const bad = keys.filter((k) => !(WRITABLE_VAMOS_SETTINGS as readonly string[]).includes(k))
@@ -685,10 +720,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { path, max_entries, offset } = z
-        .object({ path: z.string().min(1), max_entries: z.number().int().min(1).max(1000).optional(), offset: z.number().int().min(0).optional() })
-        .strict()
-        .parse(args)
+      const { path, max_entries, offset } = LIST_FILES_ARGS.parse(args)
       return await ctx.withDevice((d) => d.call('listFiles', { path, ...(max_entries ? { maxEntries: max_entries } : {}), ...(offset ? { offset } : {}) }))
     },
   },
@@ -709,15 +741,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z
-        .object({
-          path: z.string().min(1),
-          start_line: z.number().int().min(1).optional(),
-          end_line: z.number().int().min(1).optional(),
-          max_bytes: z.number().int().min(1024).max(MAX_SINGLE_CALL_BYTES).optional(),
-        })
-        .strict()
-        .parse(args)
+      const parsed = READ_FILE_ARGS.parse(args)
       if (parsed.start_line !== undefined && parsed.end_line !== undefined && parsed.end_line < parsed.start_line) {
         throw new Error(`end_line (${parsed.end_line}) must be >= start_line (${parsed.start_line})`)
       }
@@ -746,7 +770,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { path, content } = z.object({ path: z.string().min(1), content: z.string() }).strict().parse(args)
+      const { path, content } = WRITE_FILE_ARGS.parse(args)
       if (textEncoder.encode(content).byteLength > MAX_SINGLE_CALL_BYTES) {
         throw new Error('File content exceeds 128 KiB single-call limit; use edit_file or run_command for larger files')
       }
@@ -770,10 +794,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z
-        .object({ path: z.string().min(1), old_text: z.string().min(1), new_text: z.string(), replace_all: z.boolean().optional() })
-        .strict()
-        .parse(args)
+      const parsed = EDIT_FILE_ARGS.parse(args)
       return await ctx.withDevice((d) =>
         d.call('editFile', { path: parsed.path, oldText: parsed.old_text, newText: parsed.new_text, ...(parsed.replace_all !== undefined ? { replaceAll: parsed.replace_all } : {}) }),
       )
@@ -795,7 +816,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z.object({ path: z.string().min(1), query: z.string().min(1), max_matches: z.number().int().min(1).max(200).optional() }).strict().parse(args)
+      const parsed = SEARCH_FILES_ARGS.parse(args)
       return await ctx.withDevice((d) => d.call('searchFiles', { path: parsed.path, query: parsed.query, ...(parsed.max_matches ? { maxMatches: parsed.max_matches } : {}) }))
     },
   },
@@ -816,15 +837,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z
-        .object({
-          command: z.string().min(1),
-          cwd: z.string().min(1).optional(),
-          timeout_ms: z.number().int().min(100).max(120000).optional(),
-          max_output_bytes: z.number().int().min(1024).max(MAX_SINGLE_CALL_BYTES).optional(),
-        })
-        .strict()
-        .parse(args)
+      const parsed = RUN_COMMAND_ARGS.parse(args)
       const timeout = (parsed.timeout_ms ?? 30_000) + 10_000
       return await ctx.withDevice((d) =>
         d.call(
@@ -855,7 +868,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z.object({ command: z.string().min(1), cwd: z.string().min(1).optional() }).strict().parse(args)
+      const parsed = START_COMMAND_ARGS.parse(args)
       return await ctx.withDevice((d) => d.call('startCommand', { command: parsed.command, ...(parsed.cwd ? { cwd: parsed.cwd } : {}) }))
     },
   },
@@ -874,7 +887,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const parsed = z.object({ session_id: z.string().min(1), max_bytes: z.number().int().min(1024).max(MAX_SINGLE_CALL_BYTES).optional() }).strict().parse(args)
+      const parsed = POLL_COMMAND_ARGS.parse(args)
       return await ctx.withDevice((d) => d.call('pollCommand', { sessionId: parsed.session_id, ...(parsed.max_bytes ? { maxBytes: parsed.max_bytes } : {}) }))
     },
   },
@@ -892,7 +905,7 @@ const TOOLS: ToolDefinition[] = [
       },
     },
     handler: async (args, ctx) => {
-      const { session_id } = z.object({ session_id: z.string().min(1) }).strict().parse(args)
+      const { session_id } = STOP_COMMAND_ARGS.parse(args)
       return await ctx.withDevice((d) => d.call('stopCommand', { sessionId: session_id }))
     },
   },

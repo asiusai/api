@@ -13,6 +13,16 @@ type Dependencies = Pick<Env, 'MAPBOX_API_TOKEN' | 'REGISTRY' | 'NAV_RATE_LIMITE
 }
 
 const MAPBOX = 'https://api.mapbox.com'
+const SECRET_CACHE_TTL_MS = 5 * 60_000
+let cachedMapboxToken: { value: string; expiresAt: number } | undefined
+
+async function getMapboxToken(secret: Env['MAPBOX_API_TOKEN'] | undefined, now: number): Promise<string> {
+  if (!secret) return ''
+  if (cachedMapboxToken && cachedMapboxToken.expiresAt > now) return cachedMapboxToken.value
+  const value = await secret.get()
+  if (value) cachedMapboxToken = { value, expiresAt: now + SECRET_CACHE_TTL_MS }
+  return value
+}
 const number = '-?\\d{1,3}(?:\\.\\d{1,17})?'
 const POINT = new RegExp(`^(${number}),(${number})$`)
 const SESSION = /^[\w-]{16,64}$/
@@ -159,9 +169,11 @@ export async function navigationRequest(request: Request, dependencies: Dependen
   const limiter: RateLimiter = tile ? dependencies.DEVICE_MAP_LIMITER : target.kind === 'directions' ? dependencies.DEVICE_DIRECTIONS_LIMITER : dependencies.DEVICE_SEARCH_LIMITER
   const deviceLimited = await checkLimit(limiter, `${target.kind}:${claims.identity}`)
   if (deviceLimited) return deviceLimited
-  const dailyLimited = await checkDailyQuota(dependencies.REGISTRY, `nav:${target.kind}`, dependencies.now)
+  const [dailyLimited, providerToken] = await Promise.all([
+    checkDailyQuota(dependencies.REGISTRY, `nav:${target.kind}`, dependencies.now),
+    getMapboxToken(dependencies.MAPBOX_API_TOKEN, dependencies.now ?? Date.now()),
+  ])
   if (dailyLimited) return dailyLimited
-  const providerToken = dependencies.MAPBOX_API_TOKEN ? await dependencies.MAPBOX_API_TOKEN.get() : ''
   if (!providerToken) return errorResponse('unavailable', 'Navigation is not configured')
   target.url.searchParams.set('access_token', providerToken)
   let upstream: Response

@@ -46,30 +46,33 @@ export const accessAllowsReader = (document: AccessDocument, reader: string) => 
 
 export const accessAllowsPublication = (document: AccessDocument, identity: string) => document.owner === identity || !!document.authorizedApps?.includes(identity)
 
-export const verifyAccessDocument = async (document: AccessDocument) => {
-  const parsed = AccessDocument.safeParse(document)
-  if (!parsed.success) return false
-
-  const { signature, ...unsigned } = parsed.data
-  if (!(await verifyCanonical(unsigned, signature, parsed.data.owner, unsigned.signingKey))) return false
-  if (!parsed.data.keys.some((key) => key.id === parsed.data.activeKey)) return false
-  if (parsed.data.authorizedApps?.some((app) => !accessAllowsReader(parsed.data, app))) return false
+export const verifyParsedAccessDocument = async (data: AccessDocument) => {
+  const { signature, ...unsigned } = data
+  if (!(await verifyCanonical(unsigned, signature, data.owner, unsigned.signingKey))) return false
+  if (!data.keys.some((key) => key.id === data.activeKey)) return false
+  if (data.authorizedApps?.some((app) => !accessAllowsReader(data, app))) return false
 
   const keyIds = new Set<string>()
 
-  for (const key of parsed.data.keys) {
+  for (const key of data.keys) {
     if (keyIds.has(key.id)) return false
     keyIds.add(key.id)
     const recipients = new Set<string>()
     for (const grant of key.grants) {
-      if (grant.from !== parsed.data.owner || grant.keyId !== key.id) return false
+      if (grant.from !== data.owner || grant.keyId !== key.id) return false
       if (recipients.has(grant.to)) return false
       recipients.add(grant.to)
     }
-    if (!recipients.has(parsed.data.owner)) return false
+    if (!recipients.has(data.owner)) return false
   }
 
   return true
+}
+
+export const verifyAccessDocument = async (document: AccessDocument) => {
+  const parsed = AccessDocument.safeParse(document)
+  if (!parsed.success) return false
+  return verifyParsedAccessDocument(parsed.data)
 }
 
 export const decodeEncryptedObject = (bytes: Uint8Array) => {

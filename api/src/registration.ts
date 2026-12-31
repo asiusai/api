@@ -228,9 +228,11 @@ export async function deviceRequest(request: Request, env: RegistrationEnv, repl
   if (!validTokenShape(token)) return errorResponse('verification_required', 'Complete the verification in the app')
   // The limits come before siteverify. Only a verified registration counts toward the global daily cap,
   // so tokens that fail cannot use it up.
-  const ipQuota = await checkRegistrationIpQuota(env.REGISTRY, ip, now)
+  const [ipQuota, dailyLeft] = await Promise.all([
+    checkRegistrationIpQuota(env.REGISTRY, ip, now),
+    checkDailyQuota(env.REGISTRY, 'registration', now, true),
+  ])
   if (ipQuota) return ipQuota
-  const dailyLeft = await checkDailyQuota(env.REGISTRY, 'registration', now, true)
   if (dailyLeft) return dailyLeft
   const verified = await verifyRegistrationToken(env, token, ip, device)
   if (verified === 'unavailable') return errorResponse('unavailable', 'Verification is unavailable. Please retry.', { retryAfter: 5 })

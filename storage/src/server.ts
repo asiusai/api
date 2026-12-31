@@ -26,7 +26,7 @@ import {
   RecordingSummary,
 } from '../../schema/storage.ts'
 import { fromBase64Url } from '../../auth/crypto.ts'
-import { accessAllowsPublication, accessAllowsReader, sha256Base64Url, verifyAccessDocument } from './crypto.ts'
+import { accessAllowsPublication, accessAllowsReader, sha256Base64Url, verifyParsedAccessDocument } from './crypto.ts'
 import { claim, entryOf, filesKeyPrefix, indexPrefix, isPlain, mapLimit, recordingFromIndex, requireClaim, storedFile, storedRecording, summaryFields, summaryKey, writeSummary } from './recording-store.ts'
 import type { StorageDriver } from './storage.ts'
 import { publicationPath, UsageStore, type UsageOptions } from './usage-store.ts'
@@ -90,12 +90,30 @@ const validSize = (request: PresignUploadRequest, file: string) => {
   return request.contentLength > MEDIA_INDEX_BYTES && request.contentLength <= request.plaintextLength + MEDIA_INDEX_BYTES
 }
 
+const ACCESS_CACHE_MAX = 256
+const accessCacheByStorage = new WeakMap<StorageDriver, Map<string, { etag: string; access: AccessDocument }>>()
 const loadAccess = async (storage: StorageDriver, owner: string) => {
-  const text = await storage.getText(accessObjectKey(owner))
-  if (!text) return undefined
+  const found = await storage.getTextVersion(accessObjectKey(owner))
+  if (!found) return undefined
+  let cache = accessCacheByStorage.get(storage)
+  if (found.etag && cache) {
+    const cached = cache.get(owner)
+    if (cached && cached.etag === found.etag) return cached.access
+  }
   try {
-    const access = AccessDocument.safeParse(JSON.parse(text))
-    return access.success && (await verifyAccessDocument(access.data)) ? access.data : undefined
+    const access = AccessDocument.safeParse(JSON.parse(found.text))
+    if (!access.success || !(await verifyParsedAccessDocument(access.data))) return undefined
+    if (found.etag) {
+      if (!cache) {
+        cache = new Map()
+        accessCacheByStorage.set(storage, cache)
+      } else if (cache.size >= ACCESS_CACHE_MAX) {
+        const oldest = cache.keys().next().value
+        if (oldest !== undefined) cache.delete(oldest)
+      }
+      cache.set(owner, { etag: found.etag, access: access.data })
+    }
+    return access.data
   } catch {
     return undefined
   }
@@ -264,8 +282,7 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     usage.requireAllowed()
     const request = parsed(PresignUploadRequest, auth.json, 'Invalid upload request')
     const { recordingId: id, file } = parseFilePath(request.path)!
-    await usage.assertActive(id)
-    const summary = await requireClaim(storage, owner, id)
+    const [, summary] = await Promise.all([usage.assertActive(id), requireClaim(storage, owner, id)])
     // A recording uses one encryption mode, fixed by its first summary.
     if (isPlain(summary.metadata) !== (request.encryption === NO_ENCRYPTION)) return fail('encryption_mismatch', 'File encryption does not match the recording')
     if (!validSize(request, file)) return fail('bad_request', 'Invalid file size')
@@ -309,9 +326,7 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     requireOwner(auth, owner)
     const body = parsed(CompleteUploadRequest, auth.json, 'Invalid upload completion')
     const { recordingId: id } = parseFilePath(body.path)!
-    await usage.assertActive(id)
-    await requireClaim(storage, owner, id)
-    const object = await storage.head(`${owner}/${body.path}`)
+    const [, , object] = await Promise.all([usage.assertActive(id), requireClaim(storage, owner, id), storage.head(`${owner}/${body.path}`)])
     if (!object || object.checksumSha256 !== body.checksumSha256) return fail('conflict', 'The uploaded file does not match')
     await usage.complete(body.path, body.checksumSha256)
     return json({ path: body.path })
@@ -328,8 +343,12 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
   }
 
   const listFiles = async (owner: string, id: string, url: URL) => {
-    if (!(await claim(storage, owner, id))) return fail('not_found', 'Recording not found')
-    const page = await storage.listPage(filesKeyPrefix(owner, id), pageLimit(url, 100), url.searchParams.get('cursor') || undefined)
+    const limit = pageLimit(url, 100)
+    const [summary, page] = await Promise.all([
+      storage.head(summaryKey(owner, id)),
+      storage.listPage(filesKeyPrefix(owner, id), limit, url.searchParams.get('cursor') || undefined),
+    ])
+    if (!summary || summary.metadata?.recording !== id) return fail('not_found', 'Recording not found')
     const files = (await mapLimit(page.objects, 16, (object) => storedFile(storage, owner, object.key))).filter((file) => file !== undefined)
     return json({ files, cursor: page.cursor ?? null })
   }
@@ -349,7 +368,7 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     requireOwner(auth, owner)
     if (size > 1024 * 1024) return fail('payload_too_large', 'Access document too large')
     const access = parsed(AccessDocument, auth.json, 'Invalid access document')
-    if (access.owner !== owner || !(await verifyAccessDocument(access))) return fail('bad_request', 'Invalid access document signature')
+    if (access.owner !== owner || !(await verifyParsedAccessDocument(access))) return fail('bad_request', 'Invalid access document signature')
     const key = accessObjectKey(owner)
     const stored = await storage.getTextVersion(key)
     // A device can still revoke readers when uploads are disabled.
@@ -447,8 +466,9 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     }
     if (sub === '/preservation' && method === 'PUT') {
       await requireManage(storage, owner, auth)
+      const { preserved } = parsed(PreservationWrite, auth.json, 'Invalid preservation')
       await requireClaim(storage, owner, id)
-      await usage.setPreserved(id, parsed(PreservationWrite, auth.json, 'Invalid preservation').preserved)
+      await usage.setPreserved(id, preserved)
       return json(await usage.status(true))
     }
     if (sub === '/publication') {

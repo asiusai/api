@@ -148,9 +148,8 @@ export const storedFile = async (storage: StorageDriver, owner: string, key: str
 
 /** An active recording with its summary and every uploaded file. */
 export const storedRecording = async (storage: StorageDriver, owner: string, recordingId: string) => {
-  const stored = await claim(storage, owner, recordingId)
+  const [stored, objects] = await Promise.all([claim(storage, owner, recordingId), storage.list(filesKeyPrefix(owner, recordingId))])
   if (!stored || stored.metadata?.deleted === 'true') return undefined
-  const objects = await storage.list(filesKeyPrefix(owner, recordingId))
   const files = (await mapLimit(objects, 16, (object) => storedFile(storage, owner, object.key))).filter((file) => file !== undefined)
   return { stored, files }
 }

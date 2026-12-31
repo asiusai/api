@@ -1,9 +1,9 @@
-import z from 'zod'
+import { z } from 'zod'
 import type { DeviceRecord } from '../../auth/registration.ts'
 import { errorResponse, toErrorResponse } from '../../auth/errors.ts'
 import { isAddress } from '../../schema/address.ts'
 import { AccessDocument, parseFilePath, RecordingId, type WrappedAccessKey } from '../../schema/storage.ts'
-import { verifyAccessDocument } from './crypto.ts'
+import { verifyParsedAccessDocument } from './crypto.ts'
 import { claim, entryOf, indexPrefix, recordingFromIndex, storedRecording, summaryFields, summaryKey } from './recording-store.ts'
 import { accessObjectKey } from './server.ts'
 import type { StorageDriver } from './storage.ts'
@@ -77,13 +77,31 @@ const parse = (text: string) => {
 
 const sharesWith = (document: AccessDocument, reader: string | undefined) => !!reader && !!document.keys.find((key) => key.id === document.activeKey)?.grants.some((grant) => grant.to === reader)
 
+const ADMIN_ACCESS_CACHE_MAX = 256
+const adminAccessCache = new WeakMap<StorageDriver, Map<string, { etag: string; text: string; document: AccessDocument | undefined }>>()
+
 /** `access.json` of an owner: parsed, checked, and its signature verified. Undefined when missing. */
 async function loadAccess(storage: StorageDriver, owner: string) {
-  const text = await storage.getText(accessObjectKey(owner))
-  if (text === undefined) return undefined
-  const parsed = AccessDocument.safeParse(parse(text))
-  const document = parsed.success && parsed.data.owner === owner && (await verifyAccessDocument(parsed.data)) ? parsed.data : undefined
-  return { text, document }
+  const found = await storage.getTextVersion(accessObjectKey(owner))
+  if (!found) return undefined
+  let cache = adminAccessCache.get(storage)
+  if (found.etag && cache) {
+    const cached = cache.get(owner)
+    if (cached && cached.etag === found.etag) return { text: cached.text, document: cached.document }
+  }
+  const parsed = AccessDocument.safeParse(parse(found.text))
+  const document = parsed.success && parsed.data.owner === owner && (await verifyParsedAccessDocument(parsed.data)) ? parsed.data : undefined
+  if (found.etag) {
+    if (!cache) {
+      cache = new Map()
+      adminAccessCache.set(storage, cache)
+    } else if (cache.size >= ADMIN_ACCESS_CACHE_MAX) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+    cache.set(owner, { etag: found.etag, text: found.text, document })
+  }
+  return { text: found.text, document }
 }
 
 function accessReport(owner: string, text: string, document: AccessDocument | undefined, sharingPublicKey: string | undefined): AccessReport {
@@ -183,9 +201,9 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
    * Without the grant this refuses, also for plain recordings.
    */
   const sharedRecordings = async (owner: string, url: URL) => {
-    const { document, sharing } = await requireSharingAccess(owner)
     const limit = Number(url.searchParams.get('limit') ?? SUMMARY_PAGE)
     if (!Number.isInteger(limit) || limit < 1 || limit > SUMMARY_PAGE) return errorResponse('bad_request', 'Invalid page size')
+    const { document, sharing } = await requireSharingAccess(owner)
     const page = await storage.listPage(indexPrefix(owner), limit, url.searchParams.get('cursor') || undefined)
     const summaries = await mapLimit(page.objects, async (object) => {
       const recordingId = recordingFromIndex(object.key)
@@ -218,20 +236,19 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
 
   /** A 60-second presigned download URL for one file of a shared recording. Never logged or cached. */
   const sharedRecordingFileUrl = async (owner: string, recordingId: string, url: URL) => {
-    await requireSharingAccess(owner)
     const path = url.searchParams.get('path') ?? ''
     if (parseFilePath(path)?.recordingId !== recordingId) return errorResponse('bad_request', 'Invalid file path')
-    await activeRecording(owner, recordingId)
-    const info = await storage.head(`${owner}/${path}`)
+    await requireSharingAccess(owner)
+    const [, info] = await Promise.all([activeRecording(owner, recordingId), storage.head(`${owner}/${path}`)])
     if (!info?.checksumSha256) return errorResponse('not_found', 'File not found')
     return json(await storage.presignGet({ key: `${owner}/${path}`, expiresIn: 60, baseUrl: publicBaseUrl ?? url.origin, path }))
   }
 
   /** The Asius grant for one key ID of a shared recording, so Ops can derive one per-file key on the server. */
   const sharedRecordingGrant = async (owner: string, recordingId: string, url: URL) => {
-    const { document, sharing } = await requireSharingAccess(owner)
     const keyId = url.searchParams.get('keyId') ?? ''
     if (!keyId || keyId.length > 96) return errorResponse('bad_request', 'Invalid key ID')
+    const { document, sharing } = await requireSharingAccess(owner)
     await activeRecording(owner, recordingId)
     const grant = document.keys.find((key) => key.id === keyId)?.grants.find((entry) => entry.to === sharing.publicKey)
     if (!grant) return errorResponse('not_found', 'No Asius grant for this key')

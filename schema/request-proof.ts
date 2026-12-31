@@ -54,8 +54,17 @@ export const base64Url = (bytes: Uint8Array) => {
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 }
 
-export const bodyHash = async (body: Uint8Array | string = '') =>
-  base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', (typeof body === 'string' ? new TextEncoder().encode(body) : body) as Uint8Array<ArrayBuffer>)))
+const textEncoder = new TextEncoder()
+const EMPTY_BODY_HASH = '47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU'
+
+export const bodyHash = async (body: Uint8Array | string = '') => {
+  if (typeof body === 'string') {
+    if (body.length === 0) return EMPTY_BODY_HASH
+    return base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', textEncoder.encode(body))))
+  }
+  if (body.byteLength === 0) return EMPTY_BODY_HASH
+  return base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', body as Uint8Array<ArrayBuffer>)))
+}
 
 export type RequestSigner = { identity: string; signingKey: string; sign(message: Uint8Array): Promise<Uint8Array> }
 
@@ -74,6 +83,6 @@ export async function signRequest(signer: RequestSigner, request: { aud: string;
     exp: iat + Math.min(request.lifetime ?? MAX_REQUEST_LIFETIME_SECONDS, MAX_REQUEST_LIFETIME_SECONDS),
     nonce: base64Url(crypto.getRandomValues(new Uint8Array(16))),
   }
-  const signature = base64Url(await signer.sign(new TextEncoder().encode(canonicalJSON(claims))))
-  return `${REQUEST_AUTH_SCHEME} ${base64Url(new TextEncoder().encode(canonicalJSON({ ...claims, signature })))}`
+  const signature = base64Url(await signer.sign(textEncoder.encode(canonicalJSON(claims))))
+  return `${REQUEST_AUTH_SCHEME} ${base64Url(textEncoder.encode(canonicalJSON({ ...claims, signature })))}`
 }

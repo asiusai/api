@@ -7,12 +7,16 @@ type StoredEntry = { value: unknown; expiresAt: number }
  * Never stores long-term agent private keys: PKCE codes are deleted atomically on exchange.
  */
 export class OAuthStore {
+  private alarmAt: number | null | undefined
   constructor(private ctx: DurableObjectState) {}
 
   private async schedule(expiresAt: number) {
-    const current = await this.ctx.storage.getAlarm()
+    if (this.alarmAt === undefined) this.alarmAt = await this.ctx.storage.getAlarm()
     const target = expiresAt + 5_000
-    if (current === null || current > target) await this.ctx.storage.setAlarm(target)
+    if (this.alarmAt === null || this.alarmAt > target) {
+      await this.ctx.storage.setAlarm(target)
+      this.alarmAt = target
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -61,6 +65,7 @@ export class OAuthStore {
   }
 
   async alarm() {
+    this.alarmAt = null
     const now = Date.now()
     const entries = await this.ctx.storage.list<StoredEntry>()
     const expired: string[] = []
@@ -70,6 +75,9 @@ export class OAuthStore {
       else next = Math.min(next, entry.expiresAt + 5_000)
     }
     for (let i = 0; i < expired.length; i += 128) await this.ctx.storage.delete(expired.slice(i, i + 128))
-    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next)
+    if (Number.isFinite(next)) {
+      await this.ctx.storage.setAlarm(next)
+      this.alarmAt = next
+    }
   }
 }

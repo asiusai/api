@@ -11,8 +11,8 @@ const identityContext = utf8.encode('asius-identity-v1\0ML-DSA-65\0')
 export const ROOT_BYTES = 64
 export const SIGNING_PUBLIC_BYTES = 1952
 export const SIGNATURE_BYTES = 3309
-export const KEM_PUBLIC_BYTES = xwing.lengths.publicKey
-export const KEM_CIPHERTEXT_BYTES = xwing.lengths.cipherText
+export const KEM_PUBLIC_BYTES = 1216
+export const KEM_CIPHERTEXT_BYTES = 1120
 
 export function identityFromPublic(publicKey: Uint8Array): string {
   if (publicKey.length !== SIGNING_PUBLIC_BYTES) throw new Error('Invalid ML-DSA-65 public key length')

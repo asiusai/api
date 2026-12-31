@@ -8,6 +8,15 @@ import { checkIpLimit, checkLimit } from '../ip-limit.ts'
 import { checkDailyQuota } from '../quota.ts'
 
 const CLOUDFLARE_TURN_ORIGIN = 'https://rtc.live.cloudflare.com'
+const SECRET_CACHE_TTL_MS = 5 * 60_000
+let cachedTurnKey: { keyId: string; value: string; expiresAt: number } | undefined
+
+async function getTurnKey(keyId: string, secret: Env['CLOUDFLARE_TURN_KEY'], now: number): Promise<string> {
+  if (cachedTurnKey && cachedTurnKey.keyId === keyId && cachedTurnKey.expiresAt > now) return cachedTurnKey.value
+  const value = await secret.get()
+  if (value) cachedTurnKey = { keyId, value, expiresAt: now + SECRET_CACHE_TTL_MS }
+  return value
+}
 
 export type TurnDependencies = Pick<Env, 'REGISTRY' | 'TURN_RATE_LIMITER' | 'DEVICE_TURN_LIMITER' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_KEY' | 'TURN_CREDENTIAL_TTL_SECONDS'> & {
   replay: ReplayGuard
@@ -31,14 +40,17 @@ export async function turnRequest(request: Request, dependencies: TurnDependenci
   })
   const deviceLimited = await checkLimit(dependencies.DEVICE_TURN_LIMITER, claims.identity)
   if (deviceLimited) return deviceLimited
-  const dailyLimited = await checkDailyQuota(dependencies.REGISTRY, 'turn', now())
-  if (dailyLimited) return dailyLimited
   const ttl = Number(dependencies.TURN_CREDENTIAL_TTL_SECONDS)
   if (!Number.isInteger(ttl) || ttl <= 0) return errorResponse('unavailable', 'TURN is not configured')
+  const [dailyLimited, turnKey] = await Promise.all([
+    checkDailyQuota(dependencies.REGISTRY, 'turn', now()),
+    getTurnKey(dependencies.CLOUDFLARE_TURN_KEY_ID, dependencies.CLOUDFLARE_TURN_KEY, now()),
+  ])
+  if (dailyLimited) return dailyLimited
   try {
     const upstream = await (dependencies.fetch ?? fetch)(`${CLOUDFLARE_TURN_ORIGIN}/v1/turn/keys/${encodeURIComponent(dependencies.CLOUDFLARE_TURN_KEY_ID)}/credentials/generate-ice-servers`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${await dependencies.CLOUDFLARE_TURN_KEY.get()}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${turnKey}`, 'content-type': 'application/json' },
       body: JSON.stringify({ ttl }),
       redirect: 'manual',
       signal: AbortSignal.timeout(5000),

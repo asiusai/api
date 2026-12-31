@@ -190,11 +190,13 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     }
   }
 
+  const EMPTY_SHA256_HEX = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
   const signedFetch = async (method: string, key: string, init: { body?: Uint8Array | string; query?: [string, string][]; contentType?: string; condition?: Record<string, string> } = {}) => {
     const { date, dateTime } = s3Date()
     const url = urlForKey(key, init.query)
     const bodyBytes = typeof init.body === 'string' ? textEncoder.encode(init.body) : init.body
-    const payloadHash = await sha256Hex(bodyBytes ?? new Uint8Array())
+    const payloadHash = bodyBytes && bodyBytes.byteLength > 0 ? await sha256Hex(bodyBytes) : EMPTY_SHA256_HEX
     const canonicalHeaderValues: Record<string, string> = {
       host: url.host,
       'x-amz-content-sha256': payloadHash,

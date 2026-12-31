@@ -6,7 +6,6 @@ import {
   AccessDocument,
   DATA_ENCRYPTION_MAGIC,
   DownloadUrls,
-  EncryptedObjectHeader,
   NO_ENCRYPTION,
   type PresignedUrl,
   Recording,
@@ -16,7 +15,7 @@ import {
   STORAGE_PROTOCOL,
   type WrappedAccessKey,
 } from '../../../schema/storage.ts'
-import { canonicalJSON, decodeEncryptedObject, sha256Base64Url, verifyAccessDocument } from '../../../storage/src/crypto.ts'
+import { canonicalJSON, decodeEncryptedObject, sha256Base64Url, verifyParsedAccessDocument } from '../../../storage/src/crypto.ts'
 import type { DurableObjectNamespace } from '@cloudflare/workers-types'
 import { signAgentMessage, type AgentIdentity } from './token.ts'
 
@@ -68,8 +67,7 @@ async function unwrapGrant(grant: WrappedAccessKey, owner: string, identity: Age
 }
 
 async function decryptObject(bytes: Uint8Array, expectedOwner: string, expectedPath: string, folderHkdfKeyFor: (keyId: string) => Promise<CryptoKey>): Promise<Uint8Array> {
-  const { header, ciphertext } = decodeEncryptedObject(bytes)
-  const parsed = EncryptedObjectHeader.parse(header)
+  const { header: parsed, ciphertext } = decodeEncryptedObject(bytes)
   if (parsed.owner !== expectedOwner || parsed.path !== expectedPath) throw new Error('Encrypted object path or owner mismatch')
   const hkdfKey = await folderHkdfKeyFor(parsed.keyId)
   const objectKey = await crypto.subtle.deriveKey(
@@ -158,7 +156,7 @@ export class AgentStorageClient {
       this.accessPromise = (async () => {
         const response = await this.request('GET', `/v1/${this.owner}/access`)
         const doc = AccessDocument.parse(await response.json())
-        if (doc.owner !== this.owner || !(await verifyAccessDocument(doc))) throw new Error('Invalid signed access document')
+        if (doc.owner !== this.owner || !(await verifyParsedAccessDocument(doc))) throw new Error('Invalid signed access document')
         return doc
       })()
     }
@@ -208,30 +206,34 @@ export class AgentStorageClient {
     const clamped = Math.max(1, Math.min(50, Math.floor(limit)))
     const query = new URLSearchParams({ limit: String(clamped), ...(cursor ? { cursor } : {}) })
     const list = RecordingList.parse(await (await this.request('GET', `/v1/${this.owner}/recordings?${query}`)).json())
-    const routes = await Promise.all(
-      list.recordings
-        .filter((entry) => !entry.deleted && !entry.expired)
-        .map(async (entry) => {
-          try {
-            const detail = await this.getRouteSummary(entry.recordingId)
-            return {
-              recordingId: entry.recordingId,
-              createdAt: entry.createdAt,
-              updatedAt: entry.updatedAt,
-              encrypted: entry.encryption !== NO_ENCRYPTION,
-              summary: detail.summary,
-            }
-          } catch (error) {
-            return {
-              recordingId: entry.recordingId,
-              createdAt: entry.createdAt,
-              updatedAt: entry.updatedAt,
-              encrypted: entry.encryption !== NO_ENCRYPTION,
-              error: error instanceof Error ? error.message : String(error),
-            }
+    const active = list.recordings.filter((entry) => !entry.deleted && !entry.expired)
+    const routes = new Array(active.length)
+    let next = 0
+    const worker = async () => {
+      while (next < active.length) {
+        const i = next++
+        const entry = active[i]
+        try {
+          const detail = await this.getRouteSummary(entry.recordingId)
+          routes[i] = {
+            recordingId: entry.recordingId,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+            encrypted: entry.encryption !== NO_ENCRYPTION,
+            summary: detail.summary,
           }
-        }),
-    )
+        } catch (error) {
+          routes[i] = {
+            recordingId: entry.recordingId,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+            encrypted: entry.encryption !== NO_ENCRYPTION,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(8, active.length) }, worker))
     return { routes, cursor: list.cursor }
   }
 

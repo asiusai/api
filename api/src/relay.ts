@@ -370,12 +370,22 @@ export class Peer {
         const tag = json.auth[key]
         if (++authCount > 63 || typeof tag !== 'string' || !AUTH_TAG.test(tag)) return this.remove(ws, 1008, 'Invalid status broadcast')
       }
+      let basePayload: string | undefined
       for (const client of this.ctx.getWebSockets()) {
         if (client.readyState !== 1 || client === owner) continue
         const member = this.attachment(client)
         const tag = Object.hasOwn(json.auth, member.challenge) ? json.auth[member.challenge] : undefined
         if (member.admitted && member.owner === s.challenge && tag) {
-          this.send(client, { type: 'peer', from: s.id, to: member.id, payload: JSON.stringify({ ...json.payload, tag }) }, true)
+          if (basePayload === undefined) {
+            if (Object.hasOwn(json.payload, 'tag')) {
+              const { tag: _ignored, ...rest } = json.payload as Record<string, unknown>
+              basePayload = JSON.stringify(rest)
+            } else {
+              basePayload = JSON.stringify(json.payload)
+            }
+          }
+          const payload = basePayload === '{}' ? `{"tag":"${tag}"}` : `${basePayload.slice(0, -1)},"tag":"${tag}"}`
+          this.send(client, { type: 'peer', from: s.id, to: member.id, payload }, true)
         }
       }
       return

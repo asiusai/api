@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { signMLDSA65, signingPublicKeyFromPrivateKey, toBase64Url } from '../../auth/crypto.ts'
+import { KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_BYTES, xwing } from '../../auth/pqc.ts'
 import { signedRequest, testIdentity } from '../../test/identity.ts'
 import { canonicalJSON } from './crypto.ts'
 import { accessObjectKey, createStorageFetch } from './server.ts'
@@ -55,4 +56,36 @@ test('owner replaces obsolete grants while enforcing current signatures, revisio
   expect(JSON.parse(stored.text)).toEqual(replacement)
   expect(writes).toBe(1)
   expect((await request(replacement)).status).toBe(409)
+})
+
+test('KEM byte-length literals match xwing lengths and listFiles uses HEAD without fetching summary body', async () => {
+  expect(xwing.lengths.publicKey).toBe(KEM_PUBLIC_BYTES)
+  expect(xwing.lengths.cipherText).toBe(KEM_CIPHERTEXT_BYTES)
+
+  const owner = await testIdentity()
+  let headCalls = 0
+  let getTextVersionCalls = 0
+  const recId = '00000001--abcdef0123'
+  const storage = {
+    async head(key: string) {
+      headCalls++
+      if (key === `${owner.publicKey}/recordings/${recId}/summary.json`) {
+        return { size: 128, updatedAt: Date.now(), etag: 'e1', metadata: { recording: recId } }
+      }
+      return undefined
+    },
+    async getTextVersion() {
+      getTextVersionCalls++
+      throw new Error('listFiles must not download summary.json body')
+    },
+    async listPage() {
+      return { objects: [], cursor: undefined }
+    },
+  } as unknown as StorageDriver
+  const handle = createStorageFetch(storage, { isRegistered: async () => true })
+  const res = await handle(await signedRequest(owner, `https://storage.test/v1/${owner.publicKey}/recordings/${recId}/files`, 'GET'))
+  expect(res.status).toBe(200)
+  expect(await res.json()).toEqual({ files: [], cursor: null })
+  expect(headCalls).toBe(1)
+  expect(getTextVersionCalls).toBe(0)
 })

@@ -96,8 +96,9 @@ export const writeSummary = async (storage: StorageDriver, owner: string, record
   if (current && isPlain(current.metadata) !== body.plain) return fail('encryption_mismatch', current.metadata?.encryption === NO_ENCRYPTION ? 'The recording is stored without encryption' : 'The recording is stored encrypted')
   if (current?.etag !== body.etag) return fail('precondition_failed', 'Summary changed', current?.etag ? { etag: current.etag } : {})
   if (deleted) {
-    if (!(await usage.deleteRecording(recordingId, { text: body.text, etag: current!.etag, plain: body.plain }))) return fail('conflict', 'Recording changed. Please retry.')
-    return Response.json({ etag: (await storage.head(key))!.etag })
+    const result = await usage.deleteRecording(recordingId, { text: body.text, etag: current!.etag, plain: body.plain }, false, { loaded, current: current! })
+    if (!result.ok) return fail('conflict', 'Recording changed. Please retry.')
+    return Response.json({ etag: result.etag ?? (await storage.head(key))!.etag })
   }
   const created = current?.metadata?.created ?? String(usage.now())
   const metadata = { recording: recordingId, created, deleted: 'false', ...(body.plain ? { encryption: NO_ENCRYPTION } : {}) }

@@ -167,10 +167,9 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
   }
 
   /** Everything storage and the registry know about one owner. Reads only; never creates an index. */
-  const detail = async (owner: string) => {
+  const detail = async (owner: string, preloaded?: Awaited<ReturnType<UsageStore['inspect']>>) => {
     const [{ publicationRecordings, ...report }, access, registration] = await Promise.all([
-      usage(owner)
-        .inspect()
+      (preloaded ? Promise.resolve(preloaded) : usage(owner).inspect())
         .then((inspected) => ({ ...inspected, publicationRecordings: inspected.recordings.filter((recording) => recording.publicationBytes > 0).map((recording) => recording.recordingId) })),
       loadAccess(storage, owner),
       registrationOf(owner),
@@ -286,8 +285,8 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
         if (match[2] === '/policy' && request.method === 'PUT') {
           const policy = PolicyWrite.safeParse(await request.json().catch(() => null))
           if (!policy.success) return errorResponse('bad_request', 'Invalid storage policy')
-          await usage(owner).setPolicy(policy.data)
-          return json(await detail(owner))
+          const inspected = await usage(owner).setPolicy(policy.data)
+          return json(await detail(owner, inspected))
         }
       }
       return errorResponse('not_found', 'Not found')

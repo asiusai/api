@@ -27,6 +27,7 @@ const json = <T>(response: Response) => response.json() as Promise<T>
 export class DeviceRegistry {
   private adopted = false
   private alarmAt: number | null | undefined
+  private quotaCache = new Map<string, QuotaEntry>()
 
   constructor(
     private ctx: DurableObjectState,
@@ -43,13 +44,19 @@ export class DeviceRegistry {
       const windowId = Math.floor(now / windowMs)
       const expiresAt = (windowId + 1) * windowMs
       const key = `q:${windowSeconds}:${windowId}:${bucket}`
-      const saved = await this.ctx.storage.get<QuotaEntry>(key)
+      let saved = this.quotaCache.get(key)
+      if (!saved) {
+        saved = await this.ctx.storage.get<QuotaEntry>(key)
+        if (saved) this.quotaCache.set(key, saved)
+      }
       const count = saved && saved.expiresAt > now ? saved.count : 0
       if (count >= limit) {
         return Response.json({ allowed: false, retryAfter: Math.max(1, Math.ceil((expiresAt - now) / 1000)) })
       }
       if (peek === true) return Response.json({ allowed: true })
-      await this.ctx.storage.put(key, { count: count + 1, expiresAt } satisfies QuotaEntry)
+      const nextEntry: QuotaEntry = { count: count + 1, expiresAt }
+      this.quotaCache.set(key, nextEntry)
+      await this.ctx.storage.put(key, nextEntry)
       const nextPrune = expiresAt + 60_000
       if (this.alarmAt === undefined) this.alarmAt = await this.ctx.storage.getAlarm()
       if (this.alarmAt === null || this.alarmAt > nextPrune) {
@@ -103,8 +110,10 @@ export class DeviceRegistry {
     const expired: string[] = []
     let next = Infinity
     for (const [key, entry] of entries) {
-      if (entry.expiresAt <= now) expired.push(key)
-      else next = Math.min(next, entry.expiresAt + 60_000)
+      if (entry.expiresAt <= now) {
+        expired.push(key)
+        this.quotaCache.delete(key)
+      } else next = Math.min(next, entry.expiresAt + 60_000)
     }
     for (let i = 0; i < expired.length; i += 128) await this.ctx.storage.delete(expired.slice(i, i + 128))
     if (Number.isFinite(next)) {

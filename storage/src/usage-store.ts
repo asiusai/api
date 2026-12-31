@@ -2,6 +2,7 @@ import type { StorageDriver } from './storage.ts'
 import { isAddress } from '../../schema/address.ts'
 import { NO_ENCRYPTION, summaryPath } from '../../schema/storage.ts'
 import { fail, ServiceError } from '../../auth/errors.ts'
+import { mapLimit } from './recording-store.ts'
 import { DAY_MS, DEVICE_STORAGE_BYTES, RETENTION_MS, STORAGE_FULL_MESSAGE, UPLOAD_BLOCKED_MESSAGE, UPLOAD_DISABLED_MESSAGE } from './upload-policy.ts'
 
 type Pending = {
@@ -133,15 +134,16 @@ export class UsageStore {
     return this.load()
   }
 
-  private async changeWithState<T>(update: (state: Usage) => T, initial?: { state: Usage; etag: string }): Promise<{ value: T; loaded?: { state: Usage; etag: string } }> {
+  private async changeWithState<T>(update: (state: Usage) => T, initial?: { state: Usage; etag: string }): Promise<{ value: T; loaded?: { state: Usage; etag: string }; textBytes: number; state: Usage }> {
     for (let attempt = 0; attempt < 30; attempt++) {
       const { state, etag } = attempt === 0 && initial ? initial : await this.load()
       const value = update(state)
       const text = JSON.stringify(state)
+      const textBytes = sizeOf(text)
       // Bound control-plane work even for a device sending many tiny files.
-      if (sizeOf(text) > 8 * 1024 * 1024) fail('storage_full', 'Storage index is full. Delete old recordings before uploading.')
+      if (textBytes > 8 * 1024 * 1024) fail('storage_full', 'Storage index is full. Delete old recordings before uploading.')
       const put = await this.storage.putTextIfMatch(usagePath(this.owner), text, etag)
-      if (put.ok) return { value, loaded: put.etag ? { state, etag: put.etag } : undefined }
+      if (put.ok) return { value, loaded: put.etag ? { state, etag: put.etag } : undefined, textBytes, state }
       await new Promise((resolve) => setTimeout(resolve, Math.min(5 * (attempt + 1), 100)))
     }
     return fail('conflict', 'Storage changed. Please retry.')
@@ -183,17 +185,13 @@ export class UsageStore {
 
   /** Set the operator policy. Stored data stays. The next reservation follows the new policy. */
   async setPolicy(policy: StoragePolicy) {
-    await this.change((state) => {
-      state.policy = { ...(policy.blocked ? { blocked: true as const } : {}), ...(policy.limitBytes === null ? {} : { limitBytes: policy.limitBytes }), updatedAt: this.now() }
+    const { state, textBytes } = await this.changeWithState((current) => {
+      current.policy = { ...(policy.blocked ? { blocked: true as const } : {}), ...(policy.limitBytes === null ? {} : { limitBytes: policy.limitBytes }), updatedAt: this.now() }
     })
-    return this.inspect()
+    return this.inspectState(state, true, textBytes)
   }
 
-  /** Usage and recordings for operators. Reads the index only and never creates it. */
-  async inspect(): Promise<UsageReport & { recordings: UsageRecording[]; pending: UsagePending[]; indexBytes: number | null }> {
-    const saved = await this.storage.getText(usagePath(this.owner))
-    const parsed = saved ? (JSON.parse(saved) as Partial<Usage>) : undefined
-    const state: Usage = parsed?.v === 2 && parsed.objects && parsed.recordings ? (parsed as Usage) : { v: 2, objects: {}, recordings: {}, ...(parsed?.policy ? { policy: parsed.policy } : {}) }
+  private inspectState(state: Usage, indexed: boolean, indexBytes: number | null): UsageReport & { recordings: UsageRecording[]; pending: UsagePending[]; indexBytes: number | null } {
     type Group = { objects: AccountedObject[]; files: number; fileBytes: Record<string, number>; summaryBytes: number; publicationBytes: number }
     const grouped = new Map<string, Group>()
     for (const [path, object] of Object.entries(state.objects)) {
@@ -245,7 +243,7 @@ export class UsageStore {
     }
     return {
       owner: this.owner,
-      indexed: saved !== undefined,
+      indexed,
       ...totals(state),
       limitBytes: this.limitOf(state),
       customLimitBytes: state.policy?.limitBytes ?? null,
@@ -256,8 +254,16 @@ export class UsageStore {
       lastWriteAt: state.lastWriteAt ?? (lastRecording || null),
       recordings,
       pending,
-      indexBytes: saved === undefined ? null : sizeOf(saved),
+      indexBytes,
     }
+  }
+
+  /** Usage and recordings for operators. Reads the index only and never creates it. */
+  async inspect(): Promise<UsageReport & { recordings: UsageRecording[]; pending: UsagePending[]; indexBytes: number | null }> {
+    const saved = await this.storage.getText(usagePath(this.owner))
+    const parsed = saved ? (JSON.parse(saved) as Partial<Usage>) : undefined
+    const state: Usage = parsed?.v === 2 && parsed.objects && parsed.recordings ? (parsed as Usage) : { v: 2, objects: {}, recordings: {}, ...(parsed?.policy ? { policy: parsed.policy } : {}) }
+    return this.inspectState(state, saved !== undefined, saved === undefined ? null : sizeOf(saved))
   }
 
   async loadActive(recordingId: string): Promise<{ state: Usage; etag: string }> {
@@ -399,16 +405,24 @@ export class UsageStore {
     return loaded
   }
 
-  async deleteRecording(recordingId: string, deletion?: { text: string; etag: string; plain?: boolean }, onlyExpired = false) {
+  async deleteRecording(
+    recordingId: string,
+    deletion?: { text: string; etag: string; plain?: boolean },
+    onlyExpired = false,
+    preloaded?: { loaded?: { state: Usage; etag: string }; current?: { text: string; etag: string; metadata?: Record<string, string> } },
+  ): Promise<{ ok: true; etag?: string } | { ok: false }> {
     const path = summaryPath(recordingId)
-    await this.recover(path)
-    const head = await this.storage.head(`${this.owner}/${path}`)
-    if (deletion && head?.etag !== deletion.etag) return fail('precondition_failed', 'Summary changed. Reload before deleting.', head?.etag ? { etag: head.etag } : {})
-    const selected = await this.change((state) => {
+    const key = `${this.owner}/${path}`
+    const initialLoaded = preloaded?.loaded ?? (await this.recover(path))
+    if (deletion && !preloaded?.current) {
+      const head = await this.storage.head(key)
+      if (head?.etag !== deletion.etag) return fail('precondition_failed', 'Summary changed. Reload before deleting.', head?.etag ? { etag: head.etag } : {})
+    }
+    const { value: selected, loaded: afterMark } = await this.changeWithState((state) => {
       const recording = state.recordings[recordingId]
       if (!recording) return false
       if (onlyExpired && !recording.deleted && (recording.preserved || recording.createdAt + this.retentionMs > this.now())) return false
-      const busy = Object.entries(state.objects).some(([key, value]) => key.startsWith(`recordings/${recordingId}/`) && value.pending && (value.pending.text !== undefined || !value.pending.etag))
+      const busy = Object.entries(state.objects).some(([objectPath, value]) => objectPath.startsWith(`recordings/${recordingId}/`) && value.pending && (value.pending.text !== undefined || !value.pending.etag))
       if (busy) return fail('conflict', 'Uploads of this recording are being prepared. Please retry deletion.')
       let text = deletion?.text ?? ''
       const summary = state.objects[path] ?? { size: 0 }
@@ -422,30 +436,43 @@ export class UsageStore {
       recording.deleted = true
       recording.preserved = false
       return { text }
-    })
-    if (!selected) return false
-    const key = `${this.owner}/${path}`
-    const current = await this.storage.getTextVersion(key)
+    }, initialLoaded)
+    if (!selected) return { ok: false }
+    const current = preloaded?.current ?? (await this.storage.getTextVersion(key))
+    let summarySize: number | undefined
+    let summaryEtag = current?.etag
     if (current && current.metadata?.deleted !== 'true') {
       const plain: Record<string, string> = deletion?.plain && selected.text ? { encryption: NO_ENCRYPTION } : {}
       const created: Record<string, string> = current.metadata?.created ? { created: current.metadata.created } : {}
-      if (!(await this.storage.putTextIfMatch(key, selected.text, current.etag, { recording: recordingId, ...created, deleted: 'true', expired: String(!selected.text), ...plain })).ok) return false
+      const put = await this.storage.putTextIfMatch(key, selected.text, current.etag, { recording: recordingId, ...created, deleted: 'true', expired: String(!selected.text), ...plain })
+      if (!put.ok) return { ok: false }
+      summarySize = sizeOf(selected.text)
+      summaryEtag = put.etag
+    } else if (current) {
+      summarySize = sizeOf(current.text)
     }
     const removed = [...(await this.storage.list(`${this.owner}/${filesPrefix(recordingId)}`)).map((object) => object.key), `${this.owner}/${publicationPath(recordingId)}`]
     await this.storage.deleteMany(removed)
-    const summary = await this.storage.head(key)
+    const finalSize = summarySize ?? (await this.storage.head(key))?.size
     await this.change((state) => {
       for (const object of Object.keys(state.objects)) if (object.startsWith(`recordings/${recordingId}/`) && object !== path) delete state.objects[object]
-      if (summary) state.objects[path] = { size: summary.size }
+      if (finalSize !== undefined) state.objects[path] = { size: finalSize }
       state.recordings[recordingId].cleaned = true
-    })
-    return true
+    }, afterMark)
+    return { ok: true, etag: summaryEtag }
   }
 
   async maintain() {
-    const { state } = await this.load()
-    for (const [path, object] of Object.entries(state.objects)) if (object.pending) await this.recover(path)
-    for (const [id, recording] of Object.entries((await this.load()).state.recordings)) {
+    const initial = await this.load()
+    let recovered = false
+    for (const [path, object] of Object.entries(initial.state.objects)) {
+      if (object.pending) {
+        await this.recover(path)
+        recovered = true
+      }
+    }
+    const { state } = recovered ? await this.load() : initial
+    for (const [id, recording] of Object.entries(state.recordings)) {
       if ((!recording.deleted && !recording.preserved && recording.createdAt + this.retentionMs <= this.now()) || (recording.deleted && !recording.cleaned)) {
         try {
           await this.deleteRecording(id, undefined, true)
@@ -464,19 +491,32 @@ export class UsageStore {
     for (let attempt = 0; attempt < 3; attempt++) {
       const { state, etag } = await this.load()
       const found = new Set<string>()
+      const stale: string[] = []
+      let dirty = false
       for (const object of await this.storage.list(`${this.owner}/recordings/`)) {
         const path = object.key.slice(this.owner.length + 1)
         const recordingId = recordingForPath(path)
         if (recordingId && path !== summaryPath(recordingId) && state.recordings[recordingId]?.deleted) {
           // Also remove late initialization placeholders after an interrupted
           // delete. Deleted recordings never become writable again.
-          await this.storage.delete(object.key)
+          stale.push(object.key)
           continue
         }
         found.add(path)
-        if (!state.objects[path]?.pending) state.objects[path] = { size: object.size }
+        const existing = state.objects[path]
+        if (!existing?.pending && existing?.size !== object.size) {
+          state.objects[path] = { size: object.size }
+          dirty = true
+        }
       }
-      for (const [path, object] of Object.entries(state.objects)) if (!object.pending && !found.has(path)) delete state.objects[path]
+      if (stale.length) await this.storage.deleteMany(stale)
+      for (const [path, object] of Object.entries(state.objects)) {
+        if (!object.pending && !found.has(path)) {
+          delete state.objects[path]
+          dirty = true
+        }
+      }
+      if (!dirty) return
       if ((await this.storage.putTextIfMatch(usagePath(this.owner), JSON.stringify(state), etag)).ok) return
     }
     throw new Error(`Storage reconciliation remained busy for ${this.owner}`)
@@ -485,15 +525,14 @@ export class UsageStore {
 
 export async function maintainStorage(storage: StorageDriver, options: UsageOptions = {}) {
   // Retention continues independently of registration and service availability.
-  const owners = new Set<string>()
-  for (const owner of await storage.listNamespaces()) if (isAddress(owner)) owners.add(owner)
+  const owners = [...new Set((await storage.listNamespaces()).filter(isAddress))]
   const failures: unknown[] = []
-  for (const owner of owners) {
+  await mapLimit(owners, 8, async (owner) => {
     try {
       await new UsageStore(storage, owner, options).maintain()
     } catch (error) {
       failures.push(new Error(`Storage maintenance failed for ${owner}`, { cause: error }))
     }
-  }
+  })
   if (failures.length) throw new AggregateError(failures, 'Storage maintenance failed')
 }

@@ -86,22 +86,41 @@ export const decodeAgentToken = (token: string) => decodeWithPrefix(ACCESS_TOKEN
 export const encodeRefreshToken = (input: AgentTokenPayload) => encodeWithPrefix(REFRESH_TOKEN_PREFIX, input)
 export const decodeRefreshToken = (token: string) => decodeWithPrefix(REFRESH_TOKEN_PREFIX, token)
 
+const identityWipers = new WeakMap<AgentIdentity, () => void>()
+
 export function deriveAgentIdentity(seedBase64Url: string): AgentIdentity {
   const root = fromBase64Url(seedBase64Url)
   if (root.length !== ROOT_BYTES) throw new Error('Agent seed must be 64 bytes')
-  try {
-    const signing = signingKeyFromRoot(root)
-    const recording = recordingKeyFromRoot(root)
-    return {
-      publicKey: identityFromPublic(signing.publicKey),
-      signingPublicKey: toBase64Url(signing.publicKey),
-      signingKey: signing.secretKey,
-      storagePublicKey: toBase64Url(recording.publicKey),
-      storageKey: recording.secretKey,
+  const signing = signingKeyFromRoot(root)
+  let recording: { publicKey: string; secretKey: Uint8Array } | undefined
+  let wiped = false
+  const ensureRecording = () => {
+    if (!recording) {
+      if (wiped) throw new Error('Agent identity has been wiped')
+      const derived = recordingKeyFromRoot(root)
+      root.fill(0)
+      recording = { publicKey: toBase64Url(derived.publicKey), secretKey: derived.secretKey }
     }
-  } finally {
-    root.fill(0)
+    return recording
   }
+  const identity: AgentIdentity = {
+    publicKey: identityFromPublic(signing.publicKey),
+    signingPublicKey: toBase64Url(signing.publicKey),
+    signingKey: signing.secretKey,
+    get storagePublicKey() {
+      return ensureRecording().publicKey
+    },
+    get storageKey() {
+      return ensureRecording().secretKey
+    },
+  }
+  identityWipers.set(identity, () => {
+    wiped = true
+    root.fill(0)
+    signing.secretKey.fill(0)
+    recording?.secretKey.fill(0)
+  })
+  return identity
 }
 
 export function signAgentMessage(identity: AgentIdentity, data: Uint8Array): Uint8Array {
@@ -109,6 +128,11 @@ export function signAgentMessage(identity: AgentIdentity, data: Uint8Array): Uin
 }
 
 export function wipeAgentIdentity(identity: AgentIdentity): void {
+  const wipe = identityWipers.get(identity)
+  if (wipe) {
+    wipe()
+    return
+  }
   identity.signingKey.fill(0)
   identity.storageKey.fill(0)
 }

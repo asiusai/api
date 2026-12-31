@@ -49,8 +49,14 @@ export const canonicalJSON = (value: unknown): string => {
 }
 
 export const base64Url = (bytes: Uint8Array) => {
-  let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
+  let binary: string
+  if (bytes.length <= 8192) {
+    binary = String.fromCharCode(...bytes)
+  } else {
+    const parts: string[] = []
+    for (let i = 0; i < bytes.length; i += 8192) parts.push(String.fromCharCode(...bytes.subarray(i, i + 8192)))
+    binary = parts.join('')
+  }
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 }
 

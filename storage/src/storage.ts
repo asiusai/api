@@ -170,9 +170,9 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
       ['X-Amz-SignedHeaders', signedHeaders],
     ]
     const canonicalHeaders = signedHeaderNames.map((name) => `${name}:${canonicalHeaderValues[name]}\n`).join('')
-    const canonicalRequest = [method, url.pathname, canonicalQuery(query), canonicalHeaders, signedHeaders, 'UNSIGNED-PAYLOAD'].join('\n')
+    const encodedQuery = canonicalQuery(query)
+    const canonicalRequest = [method, url.pathname, encodedQuery, canonicalHeaders, signedHeaders, 'UNSIGNED-PAYLOAD'].join('\n')
     const signature = await signString(['AWS4-HMAC-SHA256', dateTime, scope, await sha256Hex(canonicalRequest)].join('\n'), date)
-    query.push(['X-Amz-Signature', signature])
 
     const headers: Record<string, string> = {}
     if (method === 'PUT' && contentType) headers['content-type'] = contentType
@@ -185,7 +185,7 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     }
     return {
       method,
-      url: `${url.origin}${url.pathname}?${canonicalQuery(query)}`,
+      url: `${url.origin}${url.pathname}?${encodedQuery}&X-Amz-Signature=${signature}`,
       headers,
       expiresAt: Date.now() + normalizeExpiresIn(expiresIn) * 1000,
       path,
@@ -289,8 +289,12 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     },
     head: async (key) => {
       const response = await signedFetch('HEAD', key)
-      if (response.status === 404) return undefined
+      if (response.status === 404) {
+        void response.body?.cancel()
+        return undefined
+      }
       if (!response.ok) throw new Error(`S3 HEAD failed: ${response.status} ${await response.text()}`)
+      void response.body?.cancel()
       return {
         key,
         size: Number(response.headers.get('content-length') ?? 0),
@@ -302,16 +306,28 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     },
     getText: async (key) => {
       const response = await signedFetch('GET', key)
-      if (response.status === 404) return undefined
+      if (response.status === 404) {
+        void response.body?.cancel()
+        return undefined
+      }
       if (!response.ok) throw new Error(`S3 GET failed: ${response.status} ${await response.text()}`)
       return response.text()
     },
     getTextVersion: async (key) => {
       const response = await signedFetch('GET', key)
-      if (response.status === 404) return undefined
-      if (!response.ok) throw new Error(`S3 GET failed: ${response.status}`)
+      if (response.status === 404) {
+        void response.body?.cancel()
+        return undefined
+      }
+      if (!response.ok) {
+        void response.body?.cancel()
+        throw new Error(`S3 GET failed: ${response.status}`)
+      }
       const etag = response.headers.get('etag')
-      if (!etag) throw new Error('S3 object has no ETag')
+      if (!etag) {
+        void response.body?.cancel()
+        throw new Error('S3 object has no ETag')
+      }
       return {
         text: await response.text(),
         etag,
@@ -325,6 +341,7 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
         contentType: 'application/json',
         condition: { ...(etag === undefined ? { 'if-none-match': '*' } : { 'if-match': etag }), ...Object.fromEntries(Object.entries(metadata ?? {}).map(([name, value]) => [`x-amz-meta-${name}`, value])) },
       })
+      void response.body?.cancel()
       if (response.status === 412 || response.status === 409) return { ok: false }
       if (!response.ok) throw new Error(`S3 conditional PUT failed: ${response.status}`)
       return { ok: true, etag: response.headers.get('etag') ?? undefined }
@@ -332,10 +349,12 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     putText: async (key, text, contentType = 'application/json') => {
       const response = await signedFetch('PUT', key, { body: text, contentType })
       if (!response.ok) throw new Error(`S3 PUT failed: ${response.status} ${await response.text()}`)
+      void response.body?.cancel()
     },
     delete: async (key) => {
       const response = await signedFetch('DELETE', key)
       if (!response.ok && response.status !== 404) throw new Error(`S3 DELETE failed: ${response.status} ${await response.text()}`)
+      void response.body?.cancel()
     },
     deleteMany: async (keys) => {
       const xmlKey = (key: string) => key.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;')

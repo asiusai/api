@@ -3,12 +3,17 @@ import { identityFromPublic, ml_dsa65, signingKeyFromRoot, verifyPqSignature } f
 const textEncoder = new TextEncoder()
 
 const bytesToBinary = (bytes: Uint8Array) => {
-  let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
-  return binary
+  if (bytes.length <= 8192) return String.fromCharCode(...bytes)
+  const parts: string[] = []
+  for (let i = 0; i < bytes.length; i += 8192) parts.push(String.fromCharCode(...bytes.subarray(i, i + 8192)))
+  return parts.join('')
 }
 
-const binaryToBytes = (binary: string) => Uint8Array.from(binary, (char) => char.charCodeAt(0))
+const binaryToBytes = (binary: string) => {
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+  return out
+}
 
 export const toBase64Url = (data: Uint8Array | string) => {
   const bytes = typeof data === 'string' ? textEncoder.encode(data) : data

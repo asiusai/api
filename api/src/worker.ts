@@ -21,17 +21,6 @@ import {
 import { ASIUS_SIGNATURE_SECURITY, errorResponses, jsonContent, registerAsiusSecurity, registerRoute } from '../../schema/openapi.ts'
 import type { Env } from './env.ts'
 import { faviconIcoResponse, iconSvgResponse } from './mcp/icon.ts'
-import {
-  authorizationServerMetadata,
-  handleAuthorize,
-  handleComplete,
-  handleRegister,
-  handleRequestInfo,
-  handleStatus,
-  handleToken,
-  protectedResourceMetadata,
-} from './mcp/oauth.ts'
-import { mcpRequest } from './mcp/server.ts'
 import { deviceRequest } from './registration.ts'
 import { relayRequest } from './relay.ts'
 import { navigationRequest } from './routes/navigation.ts'
@@ -322,21 +311,21 @@ export function createApiApp() {
   registerRoute(app, relayRoomRoute, handleRelay)
   registerRoute(app, relayHandoffRoute, handleRelay)
 
-  // MCP OAuth 2.1 discovery, authorization bridge, and Streamable HTTP endpoint.
+  // MCP OAuth 2.1 discovery, authorization bridge, and Streamable HTTP endpoint (lazy-loaded so non-MCP cold starts skip MCP modules).
   app.get('/icon.svg', () => iconSvgResponse())
   app.get('/favicon.svg', () => iconSvgResponse())
   app.get('/favicon.ico', () => faviconIcoResponse())
-  app.get('/.well-known/oauth-protected-resource', (c) => protectedResourceMetadata(c.req.raw))
-  app.get('/.well-known/oauth-protected-resource/mcp', (c) => protectedResourceMetadata(c.req.raw))
-  app.get('/.well-known/oauth-authorization-server', (c) => authorizationServerMetadata(c.req.raw))
-  app.get('/.well-known/openid-configuration', (c) => authorizationServerMetadata(c.req.raw))
-  app.all('/oauth/register', (c) => handleRegister(c.req.raw, c.env))
-  app.all('/oauth/authorize', (c) => handleAuthorize(c.req.raw, c.env))
-  app.all('/oauth/request', (c) => handleRequestInfo(c.req.raw, c.env))
-  app.all('/oauth/complete', (c) => handleComplete(c.req.raw, c.env))
-  app.all('/oauth/status', (c) => handleStatus(c.req.raw, c.env))
-  app.all('/oauth/token', (c) => handleToken(c.req.raw, c.env))
-  app.all('/mcp', (c) => mcpRequest(c.req.raw, c.env))
+  app.get('/.well-known/oauth-protected-resource', async (c) => (await import('./mcp/oauth.ts')).protectedResourceMetadata(c.req.raw))
+  app.get('/.well-known/oauth-protected-resource/mcp', async (c) => (await import('./mcp/oauth.ts')).protectedResourceMetadata(c.req.raw))
+  app.get('/.well-known/oauth-authorization-server', async (c) => (await import('./mcp/oauth.ts')).authorizationServerMetadata(c.req.raw))
+  app.get('/.well-known/openid-configuration', async (c) => (await import('./mcp/oauth.ts')).authorizationServerMetadata(c.req.raw))
+  app.all('/oauth/register', async (c) => (await import('./mcp/oauth.ts')).handleRegister(c.req.raw, c.env))
+  app.all('/oauth/authorize', async (c) => (await import('./mcp/oauth.ts')).handleAuthorize(c.req.raw, c.env))
+  app.all('/oauth/request', async (c) => (await import('./mcp/oauth.ts')).handleRequestInfo(c.req.raw, c.env))
+  app.all('/oauth/complete', async (c) => (await import('./mcp/oauth.ts')).handleComplete(c.req.raw, c.env))
+  app.all('/oauth/status', async (c) => (await import('./mcp/oauth.ts')).handleStatus(c.req.raw, c.env))
+  app.all('/oauth/token', async (c) => (await import('./mcp/oauth.ts')).handleToken(c.req.raw, c.env))
+  app.all('/mcp', async (c) => (await import('./mcp/server.ts')).mcpRequest(c.req.raw, c.env))
 
   // Preserve exact 405 / 400 error codes on wrong methods or malformed subpaths.
   // Register the more specific relay subpath before `/v1/devices/*`.

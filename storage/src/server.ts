@@ -367,10 +367,29 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
 
   const downloads = async (owner: string, auth: Auth, url: URL) => {
     const body = parsed(DownloadRequest, auth.json, 'Invalid download request')
-    const urls = await mapLimit(body.paths, 16, async (path) => {
+    const byRecording = new Map<string, string[]>()
+    for (const path of body.paths) {
       const file = parseFilePath(path)
-      if (!file && !(path.startsWith('recordings/') && path === summaryPath(path.split('/')[1] ?? ''))) return fail('bad_request', 'Invalid file path')
-      if (!(await storage.head(`${owner}/${path}`))) return fail('not_found', 'File not found')
+      const recId = file?.recordingId ?? (path.startsWith('recordings/') && path === summaryPath(path.split('/')[1] ?? '') ? path.split('/')[1]! : undefined)
+      if (!recId) return fail('bad_request', 'Invalid file path')
+      let list = byRecording.get(recId)
+      if (!list) {
+        list = []
+        byRecording.set(recId, list)
+      }
+      list.push(path)
+    }
+    const existing = new Set<string>()
+    await mapLimit([...byRecording.entries()], 16, async ([recId, paths]) => {
+      if (paths.length === 1) {
+        const key = `${owner}/${paths[0]!}`
+        if (await storage.head(key)) existing.add(key)
+        return
+      }
+      for (const object of await storage.list(`${owner}/recordings/${recId}/`)) existing.add(object.key)
+    })
+    const urls = await mapLimit(body.paths, 16, async (path) => {
+      if (!existing.has(`${owner}/${path}`)) return fail('not_found', 'File not found')
       return presignGet(owner, path, url, body.expiresIn)
     })
     return json({ urls })

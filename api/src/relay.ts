@@ -96,9 +96,25 @@ export async function relayRequest(request: Request, env: RelayEnv) {
 export class Peer {
   private authentication = new WeakSet<Socket>()
   private sessions = new WeakMap<Socket, Session>()
+  private indexed = false
+  private ownerSocket: Socket | undefined
+  private byChallenge = new Map<string, Socket>()
   private alarmAt: number | null | undefined
   private readonly ipSalt = crypto.randomUUID()
   constructor(private ctx: DurableObjectState) {}
+  private ensureIndex() {
+    if (this.indexed) return
+    this.indexed = true
+    this.ownerSocket = undefined
+    this.byChallenge.clear()
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== 1) continue
+      const s = this.attachment(ws)
+      if (!s) continue
+      this.byChallenge.set(s.challenge, ws)
+      if (s.authenticated && s.admitted && s.id === s.room) this.ownerSocket = ws
+    }
+  }
   private attachment(ws: Socket): Session {
     let s = this.sessions.get(ws)
     if (!s) {
@@ -119,11 +135,13 @@ export class Peer {
     }
   }
   private owner(): Socket | undefined {
-    for (const ws of this.ctx.getWebSockets()) {
-      if (ws.readyState !== 1) continue
+    this.ensureIndex()
+    const ws = this.ownerSocket
+    if (ws && ws.readyState === 1) {
       const s = this.attachment(ws)
-      if (s.authenticated && s.admitted && s.id === s.room) return ws
+      if (s?.authenticated && s.admitted && s.id === s.room) return ws
     }
+    this.ownerSocket = undefined
     return undefined
   }
   private send(ws: Socket, message: object, data = false, source?: Socket) {
@@ -153,6 +171,8 @@ export class Peer {
     if (!s) return
     const wasOwner = s.id === s.room && s.admitted
     const notify = s.authenticated && s.owner
+    if (this.ownerSocket === ws) this.ownerSocket = undefined
+    this.byChallenge.delete(s.challenge)
     s.admitted = false
     s.authenticated = false
     this.saveAttachment(ws, s)
@@ -240,6 +260,7 @@ export class Peer {
       ...(handoff ? { handoffUntil: owner ? this.attachment(owner).handoffUntil : Date.now() + 300000 } : {}),
     } satisfies Session)
     this.ctx.acceptWebSocket(pair[1])
+    if (this.indexed) this.byChallenge.set(challenge, pair[1])
     this.send(pair[1], { type: 'challenge', challenge })
     await this.scheduleAlarm(expires)
     return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit)
@@ -280,6 +301,9 @@ export class Peer {
           s.lastSeen = Date.now()
           delete s.ipHash
           this.saveAttachment(ws, s)
+          this.ensureIndex()
+          this.ownerSocket = ws
+          this.byChallenge.set(s.challenge, ws)
           this.send(ws, { type: 'ready', session: s.challenge })
         } else {
           const owner = this.owner()
@@ -342,23 +366,17 @@ export class Peer {
     }
     this.saveAttachment(ws, s)
     if (ws === owner && (json.type === 'admit' || json.type === 'remove')) {
-      let client: Socket | undefined
-      for (const candidate of this.ctx.getWebSockets()) {
-        if (candidate.readyState !== 1) continue
-        const member = this.attachment(candidate)
-        if (member.challenge === json.connection && member.owner === s.challenge) {
-          client = candidate
-          break
-        }
-      }
-      if (!client) return
-      if (json.type === 'remove') return this.remove(client, 1008, 'Access denied')
-      const member = this.attachment(client)
+      this.ensureIndex()
+      const candidate = typeof json.connection === 'string' ? this.byChallenge.get(json.connection) : undefined
+      if (!candidate || candidate.readyState !== 1) return
+      const member = this.attachment(candidate)
+      if (!member || member.owner !== s.challenge) return
+      if (json.type === 'remove') return this.remove(candidate, 1008, 'Access denied')
       if (!member.authenticated || member.admitted || now > member.expires) return
       member.admitted = true
       delete member.ipHash
-      this.saveAttachment(client, member)
-      this.send(client, { type: 'ready', session: member.challenge })
+      this.saveAttachment(candidate, member)
+      this.send(candidate, { type: 'ready', session: member.challenge })
       return
     }
     if (json.type === 'status') {
@@ -371,7 +389,8 @@ export class Peer {
         if (++authCount > 63 || typeof tag !== 'string' || !AUTH_TAG.test(tag)) return this.remove(ws, 1008, 'Invalid status broadcast')
       }
       let basePayload: string | undefined
-      for (const client of this.ctx.getWebSockets()) {
+      this.ensureIndex()
+      for (const client of this.byChallenge.values()) {
         if (client.readyState !== 1 || client === owner) continue
         const member = this.attachment(client)
         const tag = Object.hasOwn(json.auth, member.challenge) ? json.auth[member.challenge] : undefined
@@ -397,12 +416,12 @@ export class Peer {
       return
     }
     // A private response targets one connection, never every copy of an app key.
-    for (const candidate of this.ctx.getWebSockets()) {
-      if (candidate.readyState !== 1) continue
-      const member = this.attachment(candidate)
-      if (member.admitted && member.owner === s.challenge && member.challenge === json.connection && member.id === json.to) {
-        this.send(candidate, { type: 'peer', from: s.id, to: json.to, payload: json.payload }, true)
-        break
+    this.ensureIndex()
+    const target = typeof json.connection === 'string' ? this.byChallenge.get(json.connection) : undefined
+    if (target && target.readyState === 1) {
+      const member = this.attachment(target)
+      if (member.admitted && member.owner === s.challenge && member.id === json.to) {
+        this.send(target, { type: 'peer', from: s.id, to: json.to, payload: json.payload }, true)
       }
     }
   }

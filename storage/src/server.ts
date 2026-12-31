@@ -1,5 +1,5 @@
 import { OpenAPIHono } from '@hono/zod-openapi'
-import { fail, toErrorResponse, withRequestId } from '../../auth/errors.ts'
+import { fail, toErrorResponse } from '../../auth/errors.ts'
 import { memoryReplayGuard, verifyRequest, type ReplayGuard } from '../../auth/request-auth.ts'
 import { isAddress } from '../../schema/address.ts'
 import { registerAsiusSecurity, registerRoute } from '../../schema/openapi.ts'
@@ -185,8 +185,11 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     const publication = await loadPublication(storage, owner, id)
     const recording = publication.enabled ? await storedRecording(storage, owner, id) : undefined
     if (!recording) return undefined
-    const files = recording.files.filter((entry) => publication.files.some((key) => key.path === entry.path && key.checksumSha256 === entry.checksumSha256))
-    const keys = publication.files.filter((key) => key.path === summaryPath(id) || files.some((entry) => entry.path === key.path))
+    const publishedChecksums = new Map(publication.files.map((key) => [key.path, key.checksumSha256]))
+    const files = recording.files.filter((entry) => publishedChecksums.get(entry.path) === entry.checksumSha256)
+    const matchedPaths = new Set(files.map((entry) => entry.path))
+    const summary = summaryPath(id)
+    const keys = publication.files.filter((key) => key.path === summary || matchedPaths.has(key.path))
     return { publication, recording, files, keys }
   }
 
@@ -217,11 +220,12 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
       list.push(path)
       byRecording.set(parsedPath.recordingId, list)
     }
-    for (const [id, paths] of byRecording) {
-      const snap = await loadPublishedSnapshot(owner, id)
+    const snapshots = await Promise.all([...byRecording.entries()].map(async ([id, paths]) => ({ paths, snap: await loadPublishedSnapshot(owner, id) })))
+    for (const { paths, snap } of snapshots) {
       if (!snap) return undefined
+      const available = new Set(snap.files.map((entry) => entry.path))
       for (const path of paths) {
-        if (!snap.files.some((entry) => entry.path === path)) return undefined
+        if (!available.has(path)) return undefined
       }
     }
     const urls = await Promise.all(request.paths.map((path) => presignGet(owner, path, url, PUBLISHED_FILE_URL_SECONDS)))
@@ -234,13 +238,16 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     const publication = parsed(PublicationWrite, auth.json, 'Invalid publication')
     const recording = await storedRecording(storage, owner, id)
     if (!recording) return fail('not_found', 'Recording not found')
-    if (publication.enabled && !publication.files.some((file) => file.path === summaryPath(id))) return fail('bad_request', 'Include the recording summary')
+    const summary = summaryPath(id)
+    if (publication.enabled && !publication.files.some((file) => file.path === summary)) return fail('bad_request', 'Include the recording summary')
     const plain = isPlain(recording.stored.metadata)
     const summaryBytes = plain ? new TextEncoder().encode(recording.stored.text) : fromBase64Url(recording.stored.text)
+    const summaryChecksum = await sha256Base64Url(summaryBytes)
+    const filesByPath = new Map(recording.files.map((file) => [file.path, file]))
     for (const entry of publication.files) {
-      const isSummary = entry.path === summaryPath(id)
-      const file = recording.files.find((file) => file.path === entry.path && file.checksumSha256 === entry.checksumSha256)
-      if (isSummary ? entry.checksumSha256 !== (await sha256Base64Url(summaryBytes)) : !file) return fail('bad_request', 'The publication names a file that is not stored')
+      const isSummary = entry.path === summary
+      const file = isSummary ? undefined : filesByPath.get(entry.path)
+      if (isSummary ? entry.checksumSha256 !== summaryChecksum : !file || file.checksumSha256 !== entry.checksumSha256) return fail('bad_request', 'The publication names a file that is not stored')
       // Plain files are published without keys. Encrypted files always need their file key.
       if ((isSummary ? plain : file?.encryption === NO_ENCRYPTION) !== (entry.key === undefined)) return fail('bad_request', 'Publication keys do not match file encryption')
     }
@@ -477,7 +484,8 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     } catch (error) {
       response = toErrorResponse(error)
     }
-    const headers = new Headers(withRequestId(response, requestId).headers)
+    const headers = new Headers(response.headers)
+    headers.set('x-request-id', requestId)
     for (const [name, value] of Object.entries(cors)) headers.set(name, value)
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   }
@@ -542,4 +550,3 @@ const storageApp = (() => {
   app.onError((error) => toErrorResponse(error))
   return app
 })()
-

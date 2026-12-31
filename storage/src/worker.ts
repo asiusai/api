@@ -34,17 +34,41 @@ const required = (env: StorageWorkerEnv, name: keyof StorageWorkerEnv) => {
   return value
 }
 
-const storageForEnv = async (env: StorageWorkerEnv) => {
-  const [accessKeyId, secretAccessKey] = await Promise.all([env.STORAGE_S3_ACCESS_KEY_ID.get(), env.STORAGE_S3_SECRET_ACCESS_KEY.get()])
-  if (!accessKeyId || !secretAccessKey) throw new Error('Storage credentials are required')
-  return createS3Storage({
-    endpoint: required(env, 'STORAGE_S3_ENDPOINT'),
-    bucket: required(env, 'STORAGE_S3_BUCKET'),
-    region: required(env, 'STORAGE_S3_REGION'),
-    accessKeyId,
-    secretAccessKey,
-    forcePathStyle: env.STORAGE_S3_FORCE_PATH_STYLE === '1',
-  })
+const STORAGE_CACHE_TTL_MS = 5 * 60_000
+let cachedStorage: { key: string; expiresAt: number; promise: Promise<ReturnType<typeof createS3Storage>> } | undefined
+
+const storageForEnv = (env: StorageWorkerEnv) => {
+  const endpoint = required(env, 'STORAGE_S3_ENDPOINT')
+  const bucket = required(env, 'STORAGE_S3_BUCKET')
+  const region = required(env, 'STORAGE_S3_REGION')
+  const forcePathStyle = env.STORAGE_S3_FORCE_PATH_STYLE === '1'
+  const cacheKey = `${endpoint}|${bucket}|${region}|${forcePathStyle ? '1' : '0'}`
+  const now = Date.now()
+  if (cachedStorage && cachedStorage.key === cacheKey && cachedStorage.expiresAt > now) {
+    return cachedStorage.promise
+  }
+  const pending = (async () => {
+    const [accessKeyId, secretAccessKey] = await Promise.all([env.STORAGE_S3_ACCESS_KEY_ID.get(), env.STORAGE_S3_SECRET_ACCESS_KEY.get()])
+    if (!accessKeyId || !secretAccessKey) throw new Error('Storage credentials are required')
+    return createS3Storage({
+      endpoint,
+      bucket,
+      region,
+      accessKeyId,
+      secretAccessKey,
+      forcePathStyle,
+    })
+  })()
+  const entry = {
+    key: cacheKey,
+    expiresAt: now + STORAGE_CACHE_TTL_MS,
+    promise: pending.catch((err) => {
+      if (cachedStorage === entry) cachedStorage = undefined
+      throw err
+    }),
+  }
+  cachedStorage = entry
+  return entry.promise
 }
 
 const limiter =

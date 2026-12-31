@@ -4,7 +4,10 @@ import { createHash } from 'node:crypto'
 
 const textEncoder = new TextEncoder()
 
-const arrayBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+const arrayBuffer = (bytes: Uint8Array): ArrayBuffer =>
+  bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+    ? bytes.buffer
+    : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer)
 const cryptoBytes = (data: Uint8Array | string) => arrayBuffer(typeof data === 'string' ? textEncoder.encode(data) : data)
 
 export type PresignPutOptions = {
@@ -35,7 +38,7 @@ export type StorageDriver = {
   listNamespaces(): Promise<string[]>
   head(key: string): Promise<Omit<StoredObject, 'owner' | 'path'> | undefined>
   getText(key: string): Promise<string | undefined>
-  getTextVersion(key: string): Promise<{ text: string; etag: string; metadata?: Record<string, string> } | undefined>
+  getTextVersion(key: string): Promise<{ text: string; etag: string; updatedAt?: number; metadata?: Record<string, string> } | undefined>
   putTextIfMatch(key: string, text: string, etag: string | undefined, metadata?: Record<string, string>): Promise<boolean>
   putText(key: string, text: string, contentType?: string): Promise<void>
   delete(key: string): Promise<void>
@@ -106,14 +109,27 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
     return url
   }
 
-  const signingKey = async (date: string) => {
-    const kDate = await hmac(`AWS4${config.secretAccessKey}`, date)
-    const kRegion = await hmac(kDate, config.region)
-    const kService = await hmac(kRegion, 's3')
-    return hmac(kService, 'aws4_request')
+  let cachedSigningDate = ''
+  let cachedSigningKey: Promise<CryptoKey> | undefined
+
+  const signingKey = (date: string) => {
+    if (cachedSigningDate === date && cachedSigningKey) return cachedSigningKey
+    cachedSigningDate = date
+    const pending = (async () => {
+      const kDate = await hmac(`AWS4${config.secretAccessKey}`, date)
+      const kRegion = await hmac(kDate, config.region)
+      const kService = await hmac(kRegion, 's3')
+      const kSigning = await hmac(kService, 'aws4_request')
+      return crypto.subtle.importKey('raw', arrayBuffer(kSigning), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    })()
+    cachedSigningKey = pending.catch((err) => {
+      if (cachedSigningKey === pending) cachedSigningKey = undefined
+      throw err
+    })
+    return cachedSigningKey
   }
 
-  const signString = async (stringToSign: string, date: string) => toHex(await hmac(await signingKey(date), stringToSign))
+  const signString = async (stringToSign: string, date: string) => toHex(new Uint8Array(await crypto.subtle.sign('HMAC', await signingKey(date), cryptoBytes(stringToSign))))
 
   const credentialScope = (date: string) => `${date}/${config.region}/s3/aws4_request`
 
@@ -292,7 +308,12 @@ export const createS3Storage = (config: S3StorageConfig): StorageDriver => {
       if (!response.ok) throw new Error(`S3 GET failed: ${response.status}`)
       const etag = response.headers.get('etag')
       if (!etag) throw new Error('S3 object has no ETag')
-      return { text: await response.text(), etag, metadata: Object.fromEntries([...response.headers].filter(([key]) => key.startsWith('x-amz-meta-')).map(([key, value]) => [key.slice(11), value])) }
+      return {
+        text: await response.text(),
+        etag,
+        updatedAt: parseS3Time(response.headers.get('last-modified')),
+        metadata: Object.fromEntries([...response.headers].filter(([key]) => key.startsWith('x-amz-meta-')).map(([key, value]) => [key.slice(11), value])),
+      }
     },
     putTextIfMatch: async (key, text, etag, metadata) => {
       const response = await signedFetch('PUT', key, {

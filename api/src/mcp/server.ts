@@ -1,5 +1,6 @@
 import type { DurableObjectNamespace } from '@cloudflare/workers-types'
 import { z } from 'zod'
+import { readLimitedBody } from '../body.ts'
 import type { RateLimiter } from '../ip-limit.ts'
 import { AgentDeviceClient, DeviceRpcError, durableObjectRelayConnector, externalRelayConnector, type RelaySocketConnector } from './device-client.ts'
 import { mcpLandingPage } from './landing.ts'
@@ -41,7 +42,6 @@ type ToolDefinition = {
 
 type ToolContext = {
   payload: AgentTokenPayload
-  identity: AgentIdentity
   env: McpEnv
   clientIp: string
   requestOrigin: string
@@ -103,15 +103,37 @@ function cleanParamError(error: DeviceRpcError): string {
   return `Device error (${error.code}): ${msg || 'Request failed'}`
 }
 
+const MAX_MCP_BODY_BYTES = 256 * 1024
+const ANALYZE_CONCURRENCY = 2
+const textDecoder = new TextDecoder()
+
+async function mapLimit<T, R>(items: T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++
+      results[idx] = await run(items[idx])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}
+
 function compactRouteSummary(summary: unknown): Record<string, unknown> | null {
   if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return null
   const s = summary as Record<string, unknown>
   const out: Record<string, unknown> = {}
-  for (const key of ['program', 'status', 'startTime', 'endTime', 'durationSeconds', 'distanceMeters', 'car', 'carFingerprint', 'git', 'version', 'platform', 'segments', 'segmentCount', 'startLocation', 'endLocation', 'startCoord', 'endCoord']) {
+  for (const key of ['program', 'status', 'startTime', 'timeEstimated', 'endTime', 'durationSeconds', 'sizeBytes', 'bounds']) {
     if (key in s) out[key] = s[key]
   }
-  if (Array.isArray(s.alerts)) out.alertsCount = s.alerts.length
-  if (Array.isArray(s.events)) out.eventsCount = s.events.length
+  const data = s.data && typeof s.data === 'object' && !Array.isArray(s.data) ? (s.data as Record<string, unknown>) : s
+  for (const key of ['distanceMeters', 'engagedSeconds', 'info', 'car', 'carFingerprint', 'git', 'version', 'platform', 'segments', 'segmentCount', 'startLocation', 'endLocation', 'startCoord', 'endCoord']) {
+    if (key in data && !(key in out)) out[key] = data[key]
+  }
+  if (Array.isArray(data.alerts)) out.alertsCount = data.alerts.length
+  if (Array.isArray(data.events)) out.eventsCount = data.events.length
+  if (Array.isArray(data.coords)) out.coordsCount = data.coords.length
   if (Array.isArray(s.files)) out.deviceFileCount = s.files.length
   return out
 }
@@ -121,6 +143,14 @@ function stripCoords(summary: unknown): unknown {
   const copy = { ...(summary as Record<string, unknown>) }
   delete copy.coords
   delete copy.files
+  if (copy.data && typeof copy.data === 'object' && !Array.isArray(copy.data)) {
+    const dataCopy = { ...(copy.data as Record<string, unknown>) }
+    if (Array.isArray(dataCopy.coords)) {
+      dataCopy.coordsCount = dataCopy.coords.length
+      delete dataCopy.coords
+    }
+    copy.data = dataCopy
+  }
   return copy
 }
 
@@ -139,13 +169,13 @@ async function resolveLogFile(storage: AgentStorageClient, routeId: string, segm
       : logType === 'qlog'
         ? [`${segment}/qlog.zst`, `${segment}/qlog`]
         : [`${segment}/rlog.zst`, `${segment}/rlog`, `${segment}/qlog.zst`, `${segment}/qlog`]
-  const match = candidates.find((path) => files.some((file) => file.file === path))
+  const match = candidates.map((path) => files.find((file) => file.file === path)).find((f) => f !== undefined)
   if (!match) {
     const avail = availableLogTypes(files, segment)
     const hint = avail.length ? ` Available uploaded log types for segment ${segment}: ${avail.join(', ')}.` : ''
     throw new Error(`No ${logType ?? 'qlog/rlog'} uploaded for route ${routeId} segment ${segment}.${hint} Use request_route_upload if full logs are on the device.`)
   }
-  return { file: match, files, available: availableLogTypes(files, segment) }
+  return { file: match.file, entry: match, files, available: availableLogTypes(files, segment) }
 }
 
 const TOOLS: ToolDefinition[] = [
@@ -220,8 +250,8 @@ const TOOLS: ToolDefinition[] = [
         .strict()
         .parse(args)
       return await ctx.withStorage(async (s) => {
-        const { file, available } = await resolveLogFile(s, route_id, segment, log_type)
-        const bytes = await s.downloadFile(route_id, file)
+        const { file, entry, available } = await resolveLogFile(s, route_id, segment, log_type)
+        const bytes = await s.downloadFile(route_id, file, entry)
         return { route_id, segment, file, availableLogTypes: available, ...listLogServices(bytes) }
       })
     },
@@ -265,8 +295,8 @@ const TOOLS: ToolDefinition[] = [
         .strict()
         .parse(args)
       return await ctx.withStorage(async (s) => {
-        const { file } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
-        const bytes = await s.downloadFile(parsed.route_id, file)
+        const { file, entry } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
+        const bytes = await s.downloadFile(parsed.route_id, file, entry)
         return {
           route_id: parsed.route_id,
           segment: parsed.segment,
@@ -307,7 +337,7 @@ const TOOLS: ToolDefinition[] = [
         const [summary, files] = await Promise.all([s.getRouteSummary(parsed.route_id), s.listRouteFiles(parsed.route_id)])
         const qlogs = files
           .filter((f) => /^\d+\/qlog(\.zst)?$/.test(f.file))
-          .map((f) => ({ segment: Number(f.file.split('/')[0]), file: f.file }))
+          .map((f) => ({ segment: Number(f.file.split('/')[0]), file: f.file, entry: f }))
           .sort((a, b) => a.segment - b.segment)
         const availableSegments = qlogs.map((q) => q.segment)
         const missingSegments = parsed.segments ? parsed.segments.filter((seg) => !availableSegments.includes(seg)) : []
@@ -315,12 +345,10 @@ const TOOLS: ToolDefinition[] = [
         if (parsed.segments && selected.length === 0) {
           throw new Error(`Requested segment(s) [${parsed.segments.join(', ')}] not uploaded for route ${parsed.route_id}. Available uploaded qlog segments: [${availableSegments.join(', ')}].`)
         }
-        const segmentAnalyses = await Promise.all(
-          selected.map(async (q) => {
-            const bytes = await s.downloadFile(parsed.route_id, q.file)
-            return { segment: q.segment, file: q.file, ...analyzeLogSegment(bytes) }
-          }),
-        )
+        const segmentAnalyses = await mapLimit(selected, ANALYZE_CONCURRENCY, async (q) => {
+          const bytes = await s.downloadFile(parsed.route_id, q.file, q.entry)
+          return { segment: q.segment, file: q.file, ...analyzeLogSegment(bytes) }
+        })
         return {
           route_id: parsed.route_id,
           totalUploadedQlogs: qlogs.length,
@@ -367,8 +395,8 @@ const TOOLS: ToolDefinition[] = [
         .strict()
         .parse(args)
       return await ctx.withStorage(async (s) => {
-        const { file, available } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
-        const bytes = await s.downloadFile(parsed.route_id, file)
+        const { file, entry, available } = await resolveLogFile(s, parsed.route_id, parsed.segment, parsed.log_type)
+        const bytes = await s.downloadFile(parsed.route_id, file, entry)
         const result = queryCan(bytes, {
           addresses: parsed.addresses,
           bus: parsed.bus,
@@ -1009,14 +1037,20 @@ export async function mcpRequest(request: Request, env: McpEnv, deps: McpDepende
   const payload = decodeAgentToken(match[1])
   if (!payload) return unauthorized(request, 'Invalid or malformed Asius agent token')
 
+  const rawBody = await readLimitedBody(request, MAX_MCP_BODY_BYTES)
+  if (!rawBody) return Response.json(jsonRpcError(null, -32600, 'Request body too large'), { status: 413 })
   let body: unknown
   try {
-    body = await request.json()
+    body = JSON.parse(textDecoder.decode(rawBody))
   } catch {
     return Response.json(jsonRpcError(null, -32700, 'Parse error'), { status: 400 })
   }
 
-  const identity = deriveAgentIdentity(payload.seed)
+  let derivedIdentity: AgentIdentity | undefined
+  const getIdentity = () => {
+    if (!derivedIdentity) derivedIdentity = deriveAgentIdentity(payload.seed)
+    return derivedIdentity
+  }
   const requestOrigin = originOf(request)
   const connector = deps.relayConnector
     ? deps.relayConnector(payload, clientIp)
@@ -1026,13 +1060,12 @@ export async function mcpRequest(request: Request, env: McpEnv, deps: McpDepende
 
   const ctx: ToolContext = {
     payload,
-    identity,
     env,
     clientIp,
     requestOrigin,
     deps,
     withDevice: async (fn) => {
-      const client = new AgentDeviceClient(payload.device, identity, connector)
+      const client = new AgentDeviceClient(payload.device, getIdentity(), connector)
       try {
         await client.connect()
         return await fn(client)
@@ -1042,7 +1075,7 @@ export async function mcpRequest(request: Request, env: McpEnv, deps: McpDepende
     },
     withStorage: async (fn) => {
       const storageOrigin = await resolveStorageOrigin(payload.device, env.REGISTRY, payload.storageHost)
-      const storage = new AgentStorageClient(storageOrigin, payload.device, identity, deps.fetchImpl)
+      const storage = new AgentStorageClient(storageOrigin, payload.device, getIdentity(), deps.fetchImpl)
       try {
         return await fn(storage)
       } finally {
@@ -1062,6 +1095,6 @@ export async function mcpRequest(request: Request, env: McpEnv, deps: McpDepende
     if (reply === null) return new Response(null, { status: 202 })
     return Response.json(reply, { headers: { 'cache-control': 'no-store' } })
   } finally {
-    wipeAgentIdentity(identity)
+    if (derivedIdentity) wipeAgentIdentity(derivedIdentity)
   }
 }

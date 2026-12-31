@@ -17,6 +17,7 @@ const number = '-?\\d{1,3}(?:\\.\\d{1,17})?'
 const POINT = new RegExp(`^(${number}),(${number})$`)
 const SESSION = /^[\w-]{16,64}$/
 const LANGUAGE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})?$/
+const PLACE = new RegExp(`^/v1/nav/places/([A-Za-z0-9._=-]{1,${NAV_PLACE_ID_MAX}})$`)
 
 type Target = { url: URL; kind: 'search' | 'place' | 'directions' | 'tile' }
 
@@ -44,7 +45,7 @@ export function providerRequest(url: URL): Target | undefined {
     target.search = new URLSearchParams({ q, session_token: query.get('session')!, limit, ...(language ? { language } : {}), ...(near ? { proximity: point(near)! } : {}) }).toString()
     return { url: target, kind: 'search' }
   }
-  const place = new RegExp(`^/v1/nav/places/([A-Za-z0-9._=-]{1,${NAV_PLACE_ID_MAX}})$`).exec(path)
+  const place = PLACE.exec(path)
   if (place) {
     if (!allowed(['session']) || !SESSION.test(query.get('session') ?? '')) return
     const target = new URL(`${MAPBOX}/search/searchbox/v1/retrieve/${place[1]}`)

@@ -25,6 +25,9 @@ const json = <T>(response: Response) => response.json() as Promise<T>
  * The retired single object `devices` is read once per shard to copy its records.
  */
 export class DeviceRegistry {
+  private adopted = false
+  private alarmAt: number | null | undefined
+
   constructor(
     private ctx: DurableObjectState,
     private env: RegistrationEnv,
@@ -47,9 +50,12 @@ export class DeviceRegistry {
       }
       if (peek === true) return Response.json({ allowed: true })
       await this.ctx.storage.put(key, { count: count + 1, expiresAt } satisfies QuotaEntry)
-      const currentAlarm = await this.ctx.storage.getAlarm()
       const nextPrune = expiresAt + 60_000
-      if (currentAlarm === null || currentAlarm > nextPrune) await this.ctx.storage.setAlarm(nextPrune)
+      if (this.alarmAt === undefined) this.alarmAt = await this.ctx.storage.getAlarm()
+      if (this.alarmAt === null || this.alarmAt > nextPrune) {
+        await this.ctx.storage.setAlarm(nextPrune)
+        this.alarmAt = nextPrune
+      }
       return Response.json({ allowed: true })
     }
     if (path === '/export') {
@@ -91,6 +97,7 @@ export class DeviceRegistry {
   }
 
   async alarm() {
+    this.alarmAt = null
     const now = Date.now()
     const entries = await this.ctx.storage.list<QuotaEntry>({ prefix: 'q:' })
     const expired: string[] = []
@@ -100,12 +107,19 @@ export class DeviceRegistry {
       else next = Math.min(next, entry.expiresAt + 60_000)
     }
     for (let i = 0; i < expired.length; i += 128) await this.ctx.storage.delete(expired.slice(i, i + 128))
-    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next)
+    if (Number.isFinite(next)) {
+      await this.ctx.storage.setAlarm(next)
+      this.alarmAt = next
+    }
   }
 
   /** Copies this shard's records from the retired single object once. */
   private async adopt(shard: number) {
-    if (await this.ctx.storage.get('adopted')) return
+    if (this.adopted) return
+    if (await this.ctx.storage.get('adopted')) {
+      this.adopted = true
+      return
+    }
     const legacy = this.env.REGISTRY.get(this.env.REGISTRY.idFromName(LEGACY_OBJECT))
     const response = (await legacy.fetch(`https://registry/export?shard=${shard}`)) as unknown as Response
     if (!response.ok) throw new Error('Registry adoption failed')
@@ -113,6 +127,7 @@ export class DeviceRegistry {
     // adopt() runs before any write of this shard, so no record here is newer than the copy.
     for (let entries = Object.entries(records); entries.length; entries = entries.slice(128)) await this.ctx.storage.put(Object.fromEntries(entries.slice(0, 128)))
     await this.ctx.storage.put('adopted', true)
+    this.adopted = true
   }
 }
 
@@ -156,7 +171,10 @@ export const MAX_REGISTRATION_BODY = 16 * 1024
  */
 export async function deviceRequest(request: Request, env: RegistrationEnv, replay: ReplayGuard, now = Date.now()): Promise<Response> {
   const url = new URL(request.url)
-  if (url.pathname === '/v1/registration/verify' && request.method === 'GET') return verificationPage(url, env)
+  if (url.pathname === '/v1/registration/verify') {
+    if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
+    return verificationPage(url, env)
+  }
   if (url.pathname === '/v1/registration/config') {
     if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
     return Response.json(RegistrationConfig.parse({ configured: turnstileConfigured(env), terms: REGISTRATION_TERMS, termsUrl: REGISTRATION_TERMS_URL }))

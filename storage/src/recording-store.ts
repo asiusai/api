@@ -27,7 +27,20 @@ export const recordingFromIndex = (key: string) => key.slice(key.lastIndexOf('/'
 export const summaryKey = (owner: string, recordingId: string) => `${owner}/${summaryPath(recordingId)}`
 export const filesKeyPrefix = (owner: string, recordingId: string) => `${owner}/recordings/${recordingId}/files/`
 
-type Stored = { text: string; etag: string; metadata?: Record<string, string> }
+type Stored = { text: string; etag: string; updatedAt?: number; metadata?: Record<string, string> }
+
+export async function mapLimit<T, R>(items: T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await run(items[index])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  return results
+}
 
 // Plain recordings keep readable `encryption: none` metadata on the summary. Missing metadata means encrypted.
 export const isPlain = (metadata?: Record<string, string>) => metadata?.encryption === NO_ENCRYPTION
@@ -143,6 +156,6 @@ export const storedRecording = async (storage: StorageDriver, owner: string, rec
   const stored = await claim(storage, owner, recordingId)
   if (!stored || stored.metadata?.deleted === 'true') return undefined
   const objects = await storage.list(filesKeyPrefix(owner, recordingId))
-  const files = (await Promise.all(objects.map((object) => storedFile(storage, owner, object.key)))).filter((file) => file !== undefined)
+  const files = (await mapLimit(objects, 16, (object) => storedFile(storage, owner, object.key))).filter((file) => file !== undefined)
   return { stored, files }
 }

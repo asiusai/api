@@ -190,8 +190,9 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
     const summaries = await mapLimit(page.objects, async (object) => {
       const recordingId = recordingFromIndex(object.key)
       const found = await claim(storage, owner, recordingId)
-      const info = found && (await storage.head(summaryKey(owner, recordingId)))
-      return info ? { ...entryOf(recordingId, { ...info, metadata: found.metadata }), ...summaryFields(found) } : null
+      if (!found) return null
+      const updatedAt = found.updatedAt ?? (await storage.head(summaryKey(owner, recordingId)))?.updatedAt
+      return updatedAt !== undefined ? { ...entryOf(recordingId, { etag: found.etag, updatedAt, metadata: found.metadata }), ...summaryFields(found) } : null
     })
     const grants: WrappedAccessKey[] = document.keys.flatMap((key) => key.grants.filter((grant) => grant.to === sharing.publicKey))
     return json({ owner, sharing, grants, summaries: summaries.filter((entry) => entry !== null), cursor: page.cursor ?? null })
@@ -207,10 +208,11 @@ export const createStorageAdminFetch = (storage: StorageDriver, options: Storage
   const sharedRecordingDetail = async (owner: string, recordingId: string) => {
     const { document, sharing } = await requireSharingAccess(owner)
     const recording = await storedRecording(storage, owner, recordingId)
-    const info = recording && (await storage.head(summaryKey(owner, recordingId)))
-    if (!recording || !info) return errorResponse('not_found', 'Recording not found')
+    if (!recording) return errorResponse('not_found', 'Recording not found')
+    const updatedAt = recording.stored.updatedAt ?? (await storage.head(summaryKey(owner, recordingId)))?.updatedAt
+    if (updatedAt === undefined) return errorResponse('not_found', 'Recording not found')
     const grants: WrappedAccessKey[] = document.keys.flatMap((key) => key.grants.filter((grant) => grant.to === sharing.publicKey))
-    const summary = { ...entryOf(recordingId, { ...info, metadata: recording.stored.metadata }), ...summaryFields(recording.stored) }
+    const summary = { ...entryOf(recordingId, { etag: recording.stored.etag, updatedAt, metadata: recording.stored.metadata }), ...summaryFields(recording.stored) }
     return json({ owner, recordingId, sharing, grants, summary, files: recording.files })
   }
 

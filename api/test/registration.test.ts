@@ -188,4 +188,5 @@ test('the verification frame binds the widget to one device', async () => {
   expect(html).toContain("type:'asius-verification'")
   expect(html).toContain('sitekey:"1x00000000000000000000AA"')
   expect((await s.call(new Request(`${API}/v1/registration/verify?device=%3Cscript%3E`))).status).toBe(400)
+  expect((await s.call(new Request(`${API}/v1/registration/verify?device=${device.publicKey}`, { method: 'POST' }))).status).toBe(405)
 })

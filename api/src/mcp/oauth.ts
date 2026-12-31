@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { fromBase64Url, toBase64Url } from '../../../auth/crypto.ts'
 import { ROOT_BYTES } from '../../../auth/pqc.ts'
 import { Address } from '../../../schema/address.ts'
+import { readLimitedBody } from '../body.ts'
 import type { RateLimiter } from '../ip-limit.ts'
 import { decodeRefreshToken, encodeAgentToken, encodeRefreshToken } from './token.ts'
 
@@ -61,6 +62,54 @@ type DcrClient = {
 }
 
 const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+const MAX_OAUTH_BODY_BYTES = 16 * 1024
+const MAX_CIMD_BYTES = 16 * 1024
+
+async function checkOAuthRateLimit(request: Request, env: OAuthEnv, scope: string): Promise<Response | undefined> {
+  if (!env.MCP_LIMITER) return undefined
+  const ip = request.headers.get('cf-connecting-ip') ?? '127.0.0.1'
+  try {
+    if (!(await env.MCP_LIMITER.limit({ key: `oauth:${scope}:${ip}` })).success) {
+      return Response.json(
+        { error: 'rate_limited', error_description: 'Too many requests. Retry after 60 seconds.' },
+        { status: 429, headers: { 'retry-after': '60', 'cache-control': 'no-store' } },
+      )
+    }
+  } catch {
+    return oauthError(503, 'temporarily_unavailable', 'Rate limiter unavailable')
+  }
+  return undefined
+}
+
+async function readStreamLimited(response: Response, limit: number): Promise<string | undefined> {
+  const declared = Number(response.headers.get('content-length') ?? 0)
+  if (declared > limit) {
+    await response.body?.cancel().catch(() => {})
+    return undefined
+  }
+  const reader = response.body?.getReader()
+  if (!reader) return ''
+  const chunks: Uint8Array[] = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > limit) {
+      await reader.cancel().catch(() => {})
+      return undefined
+    }
+    chunks.push(value)
+  }
+  const combined = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return decoder.decode(combined)
+}
 
 function randomHex(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, '0')).join('')
@@ -193,8 +242,8 @@ async function fetchCimdClient(clientId: string): Promise<DcrClient | undefined>
       signal: controller.signal,
     })
     if (!response.ok) return undefined
-    const text = await response.text()
-    if (text.length > 16 * 1024) return undefined
+    const text = await readStreamLimited(response, MAX_CIMD_BYTES)
+    if (!text) return undefined
     const parsed = z
       .object({
         client_id: z.string(),
@@ -299,9 +348,13 @@ const DcrRequest = z.object({
 
 export async function handleRegister(request: Request, env: OAuthEnv): Promise<Response> {
   if (request.method !== 'POST') return oauthError(405, 'invalid_request', 'Use POST')
+  const limited = await checkOAuthRateLimit(request, env, 'register')
+  if (limited) return limited
+  const raw = await readLimitedBody(request, MAX_OAUTH_BODY_BYTES)
+  if (!raw) return oauthError(413, 'invalid_client_metadata', 'Request body too large')
   let body: unknown
   try {
-    body = await request.json()
+    body = JSON.parse(decoder.decode(raw))
   } catch {
     return oauthError(400, 'invalid_client_metadata', 'Invalid JSON body')
   }
@@ -313,7 +366,9 @@ export async function handleRegister(request: Request, env: OAuthEnv): Promise<R
   const clientId = `dcr_${randomHex(16)}`
   const clientName = normalizeClientName(parsed.data.client_name, parsed.data.redirect_uris[0])
   const record: DcrClient = { clientId, clientName, redirectUris: parsed.data.redirect_uris }
-  await storePut(env, 'dcr', `dcr:${clientId}`, record, DCR_CLIENT_TTL_MS)
+  if (!(await storePut(env, 'dcr', `dcr:${clientId}`, record, DCR_CLIENT_TTL_MS))) {
+    return oauthError(503, 'temporarily_unavailable', 'Failed to save client registration')
+  }
   return Response.json(
     {
       client_id: clientId,
@@ -329,6 +384,8 @@ export async function handleRegister(request: Request, env: OAuthEnv): Promise<R
 
 export async function handleAuthorize(request: Request, env: OAuthEnv): Promise<Response> {
   if (request.method !== 'GET') return oauthError(405, 'invalid_request', 'Use GET')
+  const limited = await checkOAuthRateLimit(request, env, 'authorize')
+  if (limited) return limited
   const url = new URL(request.url)
   const responseType = url.searchParams.get('response_type')
   const clientId = url.searchParams.get('client_id') ?? ''
@@ -360,7 +417,9 @@ export async function handleAuthorize(request: Request, env: OAuthEnv): Promise<
     createdAt: now,
     expiresAt: now + AUTH_REQUEST_TTL_MS,
   }
-  await storePut(env, `req:${reqId}`, 'req', pending, AUTH_REQUEST_TTL_MS, true)
+  if (!(await storePut(env, `req:${reqId}`, 'req', pending, AUTH_REQUEST_TTL_MS, true))) {
+    return oauthError(503, 'temporarily_unavailable', 'Failed to create authorization request')
+  }
 
   const appOrigin = (env.APP_ORIGIN || DEFAULT_APP_ORIGIN).replace(/\/$/, '')
   const apiOrigin = originOf(request)
@@ -401,9 +460,13 @@ const CompleteBody = z
 
 export async function handleComplete(request: Request, env: OAuthEnv): Promise<Response> {
   if (request.method !== 'POST') return oauthError(405, 'invalid_request', 'Use POST')
+  const limited = await checkOAuthRateLimit(request, env, 'complete')
+  if (limited) return limited
+  const raw = await readLimitedBody(request, MAX_OAUTH_BODY_BYTES)
+  if (!raw) return oauthError(413, 'invalid_request', 'Request body too large')
   let json: unknown
   try {
-    json = await request.json()
+    json = JSON.parse(decoder.decode(raw))
   } catch {
     return oauthError(400, 'invalid_request', 'Invalid JSON body')
   }
@@ -427,7 +490,9 @@ export async function handleComplete(request: Request, env: OAuthEnv): Promise<R
     resource: pending.resource,
     scope: pending.scope,
   }
-  await storePut(env, `code:${codeHash}`, 'code', record, AUTH_CODE_TTL_MS, true)
+  if (!(await storePut(env, `code:${codeHash}`, 'code', record, AUTH_CODE_TTL_MS, true))) {
+    return oauthError(503, 'temporarily_unavailable', 'Failed to store authorization code')
+  }
 
   const redirect = new URL(pending.redirectUri)
   redirect.searchParams.set('code', code)
@@ -435,7 +500,9 @@ export async function handleComplete(request: Request, env: OAuthEnv): Promise<R
   const redirectUrl = redirect.toString()
 
   // Keep the redirect URL briefly so a separate browser waiting on QR approval can finish redirecting.
-  await storePut(env, `req:${parsed.data.request}`, 'req', { ...pending, completed: true, redirectUrl }, AUTH_CODE_TTL_MS)
+  if (!(await storePut(env, `req:${parsed.data.request}`, 'req', { ...pending, completed: true, redirectUrl }, AUTH_CODE_TTL_MS))) {
+    return oauthError(503, 'temporarily_unavailable', 'Failed to complete authorization request')
+  }
   return Response.json({ redirectUrl }, { headers: { 'cache-control': 'no-store' } })
 }
 
@@ -452,24 +519,30 @@ export async function handleStatus(request: Request, env: OAuthEnv): Promise<Res
   return Response.json({ status: 'pending' }, { headers: { 'cache-control': 'no-store' } })
 }
 
-async function parseTokenBody(request: Request): Promise<Record<string, string>> {
+async function parseTokenBody(request: Request): Promise<Record<string, string> | null> {
+  const raw = await readLimitedBody(request, MAX_OAUTH_BODY_BYTES)
+  if (!raw) return null
+  const text = decoder.decode(raw)
   const contentType = (request.headers.get('content-type') ?? '').toLowerCase()
   if (contentType.includes('application/json')) {
-    const body = (await request.json()) as Record<string, unknown>
+    const body = JSON.parse(text) as Record<string, unknown>
     return Object.fromEntries(Object.entries(body).filter(([, v]) => typeof v === 'string')) as Record<string, string>
   }
-  const params = new URLSearchParams(await request.text())
+  const params = new URLSearchParams(text)
   return Object.fromEntries(params.entries())
 }
 
 export async function handleToken(request: Request, env: OAuthEnv): Promise<Response> {
   if (request.method !== 'POST') return oauthError(405, 'invalid_request', 'Use POST')
-  let params: Record<string, string>
+  const limited = await checkOAuthRateLimit(request, env, 'token')
+  if (limited) return limited
+  let params: Record<string, string> | null
   try {
     params = await parseTokenBody(request)
   } catch {
     return oauthError(400, 'invalid_request', 'Invalid token request body')
   }
+  if (!params) return oauthError(413, 'invalid_request', 'Request body too large')
   const grantType = params.grant_type
 
   if (grantType === 'authorization_code') {

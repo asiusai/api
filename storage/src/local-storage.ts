@@ -62,10 +62,22 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
     await mkdir(join(root, '.metadata'), { recursive: true })
     await writeFile(metadataPath(key), JSON.stringify(metadata))
   }
+  const etagCache = new Map<string, { mtimeMs: number; size: number; etag: string }>()
+  const computeEtag = async (path: string, mtimeMs: number, size: number) => {
+    const cached = etagCache.get(path)
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.etag
+    const etag = createHash('sha256')
+      .update(await readFile(path))
+      .digest('hex')
+    if (etagCache.size > 4096) etagCache.clear()
+    etagCache.set(path, { mtimeMs, size, etag })
+    return etag
+  }
   const getTextVersion = async (key: string) => {
     try {
-      const text = await readFile(objectPath(root, key), 'utf8')
-      return { text, etag: createHash('sha256').update(text).digest('hex'), metadata: await readMetadata(key) }
+      const path = objectPath(root, key)
+      const [text, info, metadata] = await Promise.all([readFile(path, 'utf8'), stat(path), readMetadata(key)])
+      return { text, etag: createHash('sha256').update(text).digest('hex'), updatedAt: Math.floor(info.mtimeMs), metadata }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
       throw error
@@ -84,15 +96,14 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
       const path = objectPath(root, key)
       const info = await stat(path)
       if (!info.isFile()) return undefined
+      const [etag, metadata] = await Promise.all([computeEtag(path, info.mtimeMs, info.size), readMetadata(key)])
       return {
         key,
         size: info.size,
         updatedAt: Math.floor(info.mtimeMs),
-        etag: createHash('sha256')
-          .update(await readFile(path))
-          .digest('hex'),
-        metadata: await readMetadata(key),
-        checksumSha256: (await readMetadata(key))['asius-sha256'],
+        etag,
+        metadata,
+        checksumSha256: metadata['asius-sha256'],
       }
     } catch {
       return undefined
@@ -114,6 +125,13 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
     )
 
     return keys.flat()
+  }
+
+  const walkPrefix = async (prefix: string): Promise<string[]> => {
+    const slash = prefix.lastIndexOf('/')
+    const dirParts = slash > 0 ? prefix.slice(0, slash).split('/').filter(Boolean) : []
+    const baseDir = dirParts.length ? resolve(root, ...dirParts) : resolve(root)
+    return (await walk(baseDir, dirParts)).filter((key) => key.startsWith(prefix))
   }
 
   const presign = (
@@ -154,11 +172,11 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
     presignGet: async ({ key, expiresIn, baseUrl, path }) => presign('GET', key, normalizeExpiresIn(expiresIn), baseUrl, path),
     list: async (prefix) => {
       assertSafeKey(prefix.endsWith('/') ? `${prefix}x` : prefix || 'x')
-      const keys = (await walk(resolve(root))).filter((key) => key.startsWith(prefix))
+      const keys = await walkPrefix(prefix)
       return (await Promise.all(keys.map(fileInfo))).filter((value): value is NonNullable<typeof value> => Boolean(value))
     },
     listPage: async (prefix, limit, cursor) => {
-      const keys = (await walk(resolve(root))).filter((key) => key.startsWith(prefix) && (!cursor || key > cursor)).sort()
+      const keys = (await walkPrefix(prefix)).filter((key) => !cursor || key > cursor).sort()
       const page = keys.slice(0, limit)
       const objects = (await Promise.all(page.map(fileInfo))).filter((v): v is NonNullable<typeof v> => !!v)
       return { objects, cursor: keys.length > limit ? page.at(-1) : undefined }
@@ -202,15 +220,21 @@ export const createLocalStorage = (root = '.storage'): StorageDriver => {
       await writeFile(path, text)
     },
     delete: async (key) => {
-      await unlink(objectPath(root, key)).catch((error: NodeJS.ErrnoException) => {
+      const path = objectPath(root, key)
+      etagCache.delete(path)
+      await unlink(path).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'ENOENT') throw error
       })
+      await unlink(metadataPath(key)).catch(() => {})
     },
     deleteMany: async (keys) => {
       for (const key of keys) {
-        await unlink(objectPath(root, key)).catch((error: NodeJS.ErrnoException) => {
+        const path = objectPath(root, key)
+        etagCache.delete(path)
+        await unlink(path).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error
         })
+        await unlink(metadataPath(key)).catch(() => {})
       }
     },
     handleLocalBlobRequest: async (req, token) => {

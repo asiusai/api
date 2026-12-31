@@ -3,6 +3,37 @@ import { decompress } from 'fzstd'
 import * as Log from './capnp/log.capnp.ts'
 
 const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd]
+const textDecoder = new TextDecoder()
+
+type ProtoField = { method: string; isMethod: string; capsName: string; camel: string }
+const PROTO_FIELDS = new WeakMap<object, ProtoField[]>()
+
+function getProtoFields(proto: object): ProtoField[] {
+  let cached = PROTO_FIELDS.get(proto)
+  if (cached) return cached
+  cached = []
+  for (const method of Object.getOwnPropertyNames(proto)) {
+    if (!method.startsWith('get') || method.length <= 3) continue
+    const rawName = method.slice(3)
+    let capsName = ''
+    let wasLower = false
+    for (let i = 0; i < rawName.length; i++) {
+      if (rawName[i].toLowerCase() !== rawName[i]) {
+        if (wasLower) capsName += '_'
+        wasLower = false
+      } else wasLower = true
+      capsName += rawName[i].toUpperCase()
+    }
+    cached.push({
+      method,
+      isMethod: `is${rawName}`,
+      capsName,
+      camel: rawName[0].toLowerCase() + rawName.slice(1),
+    })
+  }
+  PROTO_FIELDS.set(proto, cached)
+  return cached
+}
 
 // Map Event union enum value -> camelCase openpilot service name (for example CAR_STATE -> carState).
 const WHICH_TO_SERVICE = new Map<number, string>()
@@ -61,7 +92,7 @@ function capnpToPlain(value: any, depth = 0): unknown {
     try {
       let arr = capnp.Data.fromPointer(value).toUint8Array()
       if (arr.byteLength > 0 && arr[arr.byteLength - 1] === 0) arr = arr.subarray(0, arr.byteLength - 1)
-      return new TextDecoder().decode(arr)
+      return textDecoder.decode(arr)
     } catch {
       return undefined
     }
@@ -73,25 +104,13 @@ function capnpToPlain(value: any, depth = 0): unknown {
   const ctor = value.constructor
   const which = typeof value.which === 'function' ? value.which() : -1
   const out: Record<string, unknown> = {}
-  const proto = Object.getPrototypeOf(value)
-  for (const method of Object.getOwnPropertyNames(proto)) {
-    if (!method.startsWith('get') || method.length <= 3) continue
-    const rawName = method.slice(3)
-    const isField = value[`is${rawName}`]
+  const fields = getProtoFields(Object.getPrototypeOf(value))
+  for (const field of fields) {
+    const isField = value[field.isMethod]
     if (which !== -1 && typeof isField === 'function' && !isField.call(value)) continue
-    let capsName = ''
-    let wasLower = false
-    for (let i = 0; i < rawName.length; i++) {
-      if (rawName[i].toLowerCase() !== rawName[i]) {
-        if (wasLower) capsName += '_'
-        wasLower = false
-      } else wasLower = true
-      capsName += rawName[i].toUpperCase()
-    }
-    if (which !== -1 && typeof isField !== 'function' && ctor?.[capsName] !== undefined && which !== ctor[capsName]) continue
+    if (which !== -1 && typeof isField !== 'function' && ctor?.[field.capsName] !== undefined && which !== ctor[field.capsName]) continue
     try {
-      const camel = rawName[0].toLowerCase() + rawName.slice(1)
-      out[camel] = capnpToPlain(value[method](), depth + 1)
+      out[field.camel] = capnpToPlain(value[field.method](), depth + 1)
     } catch {
       // Skip unreadable union/pointer fields.
     }
@@ -104,8 +123,7 @@ function readMonoNs(event: Log.Event): bigint {
   return dv.getBigUint64(0, true)
 }
 
-function iterateEvents(rawBytes: Uint8Array, onEvent: (event: Log.Event, service: string, monoNs: bigint) => boolean | void) {
-  const bytes = maybeDecompress(rawBytes)
+function iterateDecompressedEvents(bytes: Uint8Array, onEvent: (event: Log.Event, service: string, monoNs: bigint) => boolean | void) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let offset = 0
   while (offset < bytes.byteLength) {
@@ -170,13 +188,13 @@ function maybeParseJsonString(value: unknown): unknown {
   }
 }
 
-function segmentTiming(rawBytes: Uint8Array) {
+function segmentTiming(bytes: Uint8Array) {
   let initDataNs: bigint | null = null
   let firstNonInitNs: bigint | null = null
   let lastNonInitNs: bigint | null = null
   let anyFirstNs: bigint | null = null
   let anyLastNs: bigint | null = null
-  iterateEvents(rawBytes, (_event, service, monoNs) => {
+  iterateDecompressedEvents(bytes, (_event, service, monoNs) => {
     if (anyFirstNs === null || monoNs < anyFirstNs) anyFirstNs = monoNs
     if (anyLastNs === null || monoNs > anyLastNs) anyLastNs = monoNs
     if (service === 'initData') {
@@ -200,13 +218,31 @@ function relativeSec(monoNs: bigint, baseNs: bigint, service: string): number {
 }
 
 export function listLogServices(rawBytes: Uint8Array) {
+  const bytes = maybeDecompress(rawBytes)
   const counts: Record<string, number> = {}
   let totalEvents = 0
-  const { durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
-  iterateEvents(rawBytes, (_event, service) => {
+  let initDataNs: bigint | null = null
+  let firstNonInitNs: bigint | null = null
+  let lastNonInitNs: bigint | null = null
+  let anyFirstNs: bigint | null = null
+  let anyLastNs: bigint | null = null
+  iterateDecompressedEvents(bytes, (_event, service, monoNs) => {
     totalEvents++
     counts[service] = (counts[service] ?? 0) + 1
+    if (anyFirstNs === null || monoNs < anyFirstNs) anyFirstNs = monoNs
+    if (anyLastNs === null || monoNs > anyLastNs) anyLastNs = monoNs
+    if (service === 'initData') {
+      if (initDataNs === null) initDataNs = monoNs
+      return
+    }
+    if (firstNonInitNs === null || monoNs < firstNonInitNs) firstNonInitNs = monoNs
+    if (lastNonInitNs === null || monoNs > lastNonInitNs) lastNonInitNs = monoNs
   })
+  const baseNs = firstNonInitNs ?? anyFirstNs
+  const endNs = lastNonInitNs ?? anyLastNs
+  const durationSeconds = baseNs !== null && endNs !== null && endNs >= baseNs ? Math.round((Number(endNs - baseNs) / 1e9) * 1000) / 1000 : 0
+  const routeOffsetSec =
+    initDataNs !== null && baseNs !== null && baseNs > initDataNs ? Math.round((Number(baseNs - initDataNs) / 1e9) * 1000) / 1000 : 0
   return {
     totalEvents,
     durationSeconds,
@@ -226,19 +262,20 @@ export type QueryLogOptions = {
 }
 
 export function queryLog(rawBytes: Uint8Array, options: QueryLogOptions) {
+  const bytes = maybeDecompress(rawBytes)
   const wanted = new Set(options.services)
   const unknownServices = options.services.filter((s) => !SERVICE_TO_GETTER.has(s))
   const seenServices = new Set<string>()
   const matchedFields = new Set<string>()
   const limit = Math.max(1, Math.min(250, Math.floor(options.limit ?? 50)))
   const minIntervalSec = options.sampleHz && options.sampleHz > 0 ? 1 / options.sampleHz : 0
-  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
+  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(bytes)
   const lastEmitted = new Map<string, number>()
   const records: { t: number; service: string; valid: boolean; data: unknown }[] = []
   let truncated = false
   let skippedEmptyCount = 0
 
-  iterateEvents(rawBytes, (event, service, monoNs) => {
+  iterateDecompressedEvents(bytes, (event, service, monoNs) => {
     seenServices.add(service)
     if (!wanted.has(service)) return
     const t = baseNs !== null ? relativeSec(monoNs, baseNs, service) : 0
@@ -291,14 +328,15 @@ export type QueryCanOptions = {
 }
 
 export function queryCan(rawBytes: Uint8Array, options: QueryCanOptions = {}) {
+  const bytes = maybeDecompress(rawBytes)
   const wantedAddresses = options.addresses?.length ? new Set(options.addresses) : undefined
   const limit = Math.max(1, Math.min(500, Math.floor(options.limit ?? 200)))
-  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
+  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(bytes)
   const frames: { t: number; bus: number; address: number; addressHex: string; dataHex: string; length: number }[] = []
   const addressCounts = new Map<string, number>()
   let truncated = false
 
-  iterateEvents(rawBytes, (event, service, monoNs) => {
+  iterateDecompressedEvents(bytes, (event, service, monoNs) => {
     if (service !== 'can' && service !== 'sendcan') return
     const t = baseNs !== null ? relativeSec(monoNs, baseNs, service) : 0
     if (options.startSec !== undefined && t < options.startSec) return
@@ -340,7 +378,8 @@ export function queryCan(rawBytes: Uint8Array, options: QueryCanOptions = {}) {
 }
 
 export function analyzeLogSegment(rawBytes: Uint8Array) {
-  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(rawBytes)
+  const bytes = maybeDecompress(rawBytes)
+  const { baseNs, durationSeconds, routeOffsetSec } = segmentTiming(bytes)
   let speedMin = Infinity
   let speedMax = -Infinity
   let speedSum = 0
@@ -390,7 +429,7 @@ export function analyzeLogSegment(rawBytes: Uint8Array) {
   let prevEnabled: boolean | null = null
   const transitions: { t: number; enabled: boolean }[] = []
 
-  iterateEvents(rawBytes, (event, service, monoNs) => {
+  iterateDecompressedEvents(bytes, (event, service, monoNs) => {
     const t = Math.round((baseNs !== null ? relativeSec(monoNs, baseNs, service) : 0) * 100) / 100
 
     if (service === 'carState') {

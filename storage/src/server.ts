@@ -27,7 +27,7 @@ import {
 } from '../../schema/storage.ts'
 import { fromBase64Url } from '../../auth/crypto.ts'
 import { accessAllowsPublication, accessAllowsReader, sha256Base64Url, verifyAccessDocument } from './crypto.ts'
-import { claim, entryOf, filesKeyPrefix, indexPrefix, isPlain, recordingFromIndex, requireClaim, storedFile, storedRecording, summaryFields, summaryKey, writeSummary } from './recording-store.ts'
+import { claim, entryOf, filesKeyPrefix, indexPrefix, isPlain, mapLimit, recordingFromIndex, requireClaim, storedFile, storedRecording, summaryFields, summaryKey, writeSummary } from './recording-store.ts'
 import type { StorageDriver } from './storage.ts'
 import { publicationPath, UsageStore, type UsageOptions } from './usage-store.ts'
 import { z } from 'zod'
@@ -100,18 +100,22 @@ const loadAccess = async (storage: StorageDriver, owner: string) => {
     return undefined
   }
 }
-const canRead = async (storage: StorageDriver, owner: string, identity: string) => {
-  if (owner === identity) return true
+const readAccess = async (storage: StorageDriver, owner: string, identity: string) => {
+  if (owner === identity) return { allowed: true as const, canManage: true as const, access: undefined as AccessDocument | undefined }
   const access = await loadAccess(storage, owner)
-  return access ? accessAllowsReader(access, identity) : false
+  const allowed = access ? accessAllowsReader(access, identity) : false
+  return { allowed, canManage: access ? accessAllowsPublication(access, identity) : false, access }
 }
+const canRead = async (storage: StorageDriver, owner: string, identity: string) => (await readAccess(storage, owner, identity)).allowed
 const canManage = async (storage: StorageDriver, owner: string, identity: string) => {
   if (identity === owner) return true
   const access = await loadAccess(storage, owner)
   return access ? accessAllowsPublication(access, identity) : false
 }
 const requireRead = async (storage: StorageDriver, owner: string, auth: Auth) => {
-  if (!(await canRead(storage, owner, auth.identity))) fail('forbidden', 'Not allowed to read these recordings')
+  const result = await readAccess(storage, owner, auth.identity)
+  if (!result.allowed) fail('forbidden', 'Not allowed to read these recordings')
+  return result
 }
 const requireManage = async (storage: StorageDriver, owner: string, auth: Auth) => {
   if (!(await canManage(storage, owner, auth.identity))) fail('forbidden', 'Only the device and its authorized apps can change recordings')
@@ -189,9 +193,9 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
   const publishedRecordingResponse = async (owner: string, id: string) => {
     const snap = await loadPublishedSnapshot(owner, id)
     if (!snap) return undefined
-    const info = await storage.head(summaryKey(owner, id))
+    const updatedAt = snap.recording.stored.updatedAt ?? (await storage.head(summaryKey(owner, id)))!.updatedAt
     return json({
-      ...entryOf(id, { ...info!, etag: snap.recording.stored.etag, metadata: snap.recording.stored.metadata }),
+      ...entryOf(id, { updatedAt, etag: snap.recording.stored.etag, metadata: snap.recording.stored.metadata }),
       ...(snap.publication.summary ? { summary: snap.publication.summary, encryption: NO_ENCRYPTION } : { encryptedSummary: snap.publication.encryptedSummary }),
       keys: snap.keys,
     })
@@ -308,33 +312,29 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
 
   const listRecordings = async (owner: string, url: URL) => {
     const page = await storage.listPage(indexPrefix(owner), pageLimit(url, 20), url.searchParams.get('cursor') || undefined)
-    const recordings = await Promise.all(
-      page.objects.map(async (object) => {
-        const id = recordingFromIndex(object.key)
-        const info = await storage.head(summaryKey(owner, id))
-        return info && info.metadata?.recording === id ? entryOf(id, info) : undefined
-      }),
-    )
+    const recordings = await mapLimit(page.objects, 16, async (object) => {
+      const id = recordingFromIndex(object.key)
+      const info = await storage.head(summaryKey(owner, id))
+      return info && info.metadata?.recording === id ? entryOf(id, info) : undefined
+    })
     return json({ recordings: recordings.filter((entry) => entry !== undefined), cursor: page.cursor ?? null })
   }
 
   const listFiles = async (owner: string, id: string, url: URL) => {
     if (!(await claim(storage, owner, id))) return fail('not_found', 'Recording not found')
     const page = await storage.listPage(filesKeyPrefix(owner, id), pageLimit(url, 100), url.searchParams.get('cursor') || undefined)
-    const files = (await Promise.all(page.objects.map((object) => storedFile(storage, owner, object.key)))).filter((file) => file !== undefined)
+    const files = (await mapLimit(page.objects, 16, (object) => storedFile(storage, owner, object.key))).filter((file) => file !== undefined)
     return json({ files, cursor: page.cursor ?? null })
   }
 
   const downloads = async (owner: string, auth: Auth, url: URL) => {
     const body = parsed(DownloadRequest, auth.json, 'Invalid download request')
-    const urls = await Promise.all(
-      body.paths.map(async (path) => {
-        const file = parseFilePath(path)
-        if (!file && !(path.startsWith('recordings/') && path === summaryPath(path.split('/')[1] ?? ''))) return fail('bad_request', 'Invalid file path')
-        if (!(await storage.head(`${owner}/${path}`))) return fail('not_found', 'File not found')
-        return presignGet(owner, path, url, body.expiresIn)
-      }),
-    )
+    const urls = await mapLimit(body.paths, 16, async (path) => {
+      const file = parseFilePath(path)
+      if (!file && !(path.startsWith('recordings/') && path === summaryPath(path.split('/')[1] ?? ''))) return fail('bad_request', 'Invalid file path')
+      if (!(await storage.head(`${owner}/${path}`))) return fail('not_found', 'File not found')
+      return presignGet(owner, path, url, body.expiresIn)
+    })
     return json({ urls })
   }
 
@@ -388,14 +388,14 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     const usage = new UsageStore(storage, owner, { ...options, registered: true })
     if (route === '/access') {
       if (method === 'GET') {
-        await requireRead(storage, owner, auth)
-        return json((await loadAccess(storage, owner)) ?? fail('not_found', 'No access document'))
+        const { access } = await requireRead(storage, owner, auth)
+        return json(access ?? (await loadAccess(storage, owner)) ?? fail('not_found', 'No access document'))
       }
       if (method === 'PUT') return putAccess(owner, auth, usage, body.length)
     }
     if (route === '/storage' && method === 'GET') {
-      await requireRead(storage, owner, auth)
-      return json(await usage.status(await canManage(storage, owner, auth.identity)))
+      const { canManage: manageable } = await requireRead(storage, owner, auth)
+      return json(await usage.status(manageable))
     }
     if (route === '/uploads/presign' && method === 'POST') return presignUpload(owner, auth, url, usage)
     if (route === '/uploads/complete' && method === 'POST') return completeUpload(owner, auth, usage)
@@ -416,8 +416,8 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
       if (await canRead(storage, owner, auth.identity)) {
         const stored = await claim(storage, owner, id)
         if (!stored) return fail('not_found', 'Recording not found')
-        const info = await storage.head(summaryKey(owner, id))
-        return json({ ...entryOf(id, { ...info!, etag: stored.etag, metadata: stored.metadata }), ...summaryFields(stored) })
+        const updatedAt = stored.updatedAt ?? (await storage.head(summaryKey(owner, id)))!.updatedAt
+        return json({ ...entryOf(id, { updatedAt, etag: stored.etag, metadata: stored.metadata }), ...summaryFields(stored) })
       }
       await limited(options.publishedLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
       const res = await publishedRecordingResponse(owner, id)
@@ -447,43 +447,79 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
     if (sub === '/publication') {
       if (method === 'PUT') return putPublication(owner, id, auth, usage)
       if (method === 'GET') {
-        await requireRead(storage, owner, auth)
+        const { canManage: manageable } = await requireRead(storage, owner, auth)
         const publication = await loadPublication(storage, owner, id)
-        return json({ enabled: publication.enabled, fileCount: fileCount(publication.files), canManage: await canManage(storage, owner, auth.identity) })
+        return json({ enabled: publication.enabled, fileCount: fileCount(publication.files), canManage: manageable })
       }
     }
     return fail('method_not_allowed', 'Method not allowed')
   }
 
-  const app = new OpenAPIHono()
+  const runtime: StorageRuntime = {
+    storage,
+    options,
+    limited,
+    ownerRequest,
+  }
+
+  const cors = {
+    'access-control-allow-origin': options.corsOrigin ?? '*',
+    'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'access-control-allow-headers': 'authorization, content-type, range',
+    'access-control-expose-headers': 'content-length, content-range, accept-ranges, retry-after, x-request-id',
+    'access-control-max-age': '86400',
+  }
+  return async (request: Request) => {
+    const requestId = crypto.randomUUID()
+    let response: Response
+    try {
+      response = await storageApp.fetch(request, runtime)
+    } catch (error) {
+      response = toErrorResponse(error)
+    }
+    const headers = new Headers(withRequestId(response, requestId).headers)
+    for (const [name, value] of Object.entries(cors)) headers.set(name, value)
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+  }
+}
+
+type StorageRuntime = {
+  storage: StorageDriver
+  options: StorageFetchOptions
+  limited: (limiter: Limiter | undefined, key: string) => Promise<void>
+  ownerRequest: (request: Request, url: URL, owner: string, route: string) => Promise<Response>
+}
+
+const storageApp = (() => {
+  const app = new OpenAPIHono<{ Bindings: StorageRuntime }>()
   registerAsiusSecurity(app)
   app.options('*', () => new Response(null, { status: 204 }))
 
-  const healthHandler = () => json({ service: 'asius-storage', version: options.version ?? 'dev', status: 'ok' })
+  const healthHandler = (c: { env: StorageRuntime }) => json({ service: 'asius-storage', version: c.env.options.version ?? 'dev', status: 'ok' })
   app.get('/', healthHandler)
   registerRoute(app, storageRoutes.health, healthHandler)
   app.doc31('/openapi.json', STORAGE_OPENAPI_INFO)
 
   registerRoute(app, storageRoutes.config, async (c) => {
-    await limited(options.ipLimiter, c.req.raw.headers.get('cf-connecting-ip') ?? 'local')
-    return json(StorageConfig.parse({ sharingPublicKey: options.sharingPublicKey?.trim() || undefined, sharingStoragePublicKey: options.sharingStoragePublicKey?.trim() || undefined }))
+    await c.env.limited(c.env.options.ipLimiter, c.req.raw.headers.get('cf-connecting-ip') ?? 'local')
+    return json(StorageConfig.parse({ sharingPublicKey: c.env.options.sharingPublicKey?.trim() || undefined, sharingStoragePublicKey: c.env.options.sharingStoragePublicKey?.trim() || undefined }))
   })
 
   app.all('/v1/blob/*', async (c) => {
-    await limited(options.ipLimiter, c.req.raw.headers.get('cf-connecting-ip') ?? 'local')
-    if (!storage.handleLocalBlobRequest) return fail('not_found', 'Not found')
+    await c.env.limited(c.env.options.ipLimiter, c.req.raw.headers.get('cf-connecting-ip') ?? 'local')
+    if (!c.env.storage.handleLocalBlobRequest) return fail('not_found', 'Not found')
     const url = new URL(c.req.raw.url)
-    return storage.handleLocalBlobRequest(c.req.raw, url.pathname.slice('/v1/blob/'.length))
+    return c.env.storage.handleLocalBlobRequest(c.req.raw, url.pathname.slice('/v1/blob/'.length))
   })
 
-  const handleOwner = async (c: { req: { raw: Request } }) => {
+  const handleOwner = async (c: { req: { raw: Request }; env: StorageRuntime }) => {
     const request = c.req.raw
     const url = new URL(request.url)
-    await limited(options.ipLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
+    await c.env.limited(c.env.options.ipLimiter, request.headers.get('cf-connecting-ip') ?? 'local')
     const ownerMatch = /^\/v1\/([^/]+)(\/.*)$/.exec(url.pathname)
     if (!ownerMatch) return fail('not_found', 'Not found')
     if (!isAddress(ownerMatch[1])) return fail('bad_request', 'Invalid owner')
-    return ownerRequest(request, url, ownerMatch[1], ownerMatch[2])
+    return c.env.ownerRequest(request, url, ownerMatch[1], ownerMatch[2])
   }
 
   registerRoute(app, storageRoutes.getAccess, handleOwner)
@@ -504,25 +540,6 @@ export const createStorageFetch = (storage: StorageDriver, options: StorageFetch
 
   app.notFound(() => fail('not_found', 'Not found'))
   app.onError((error) => toErrorResponse(error))
-
-  const cors = {
-    'access-control-allow-origin': options.corsOrigin ?? '*',
-    'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'access-control-allow-headers': 'authorization, content-type, range',
-    'access-control-expose-headers': 'content-length, content-range, accept-ranges, retry-after, x-request-id',
-    'access-control-max-age': '86400',
-  }
-  return async (request: Request) => {
-    const requestId = crypto.randomUUID()
-    let response: Response
-    try {
-      response = await app.fetch(request)
-    } catch (error) {
-      response = toErrorResponse(error)
-    }
-    const headers = new Headers(withRequestId(response, requestId).headers)
-    for (const [name, value] of Object.entries(cors)) headers.set(name, value)
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
-  }
-}
+  return app
+})()
 

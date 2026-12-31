@@ -2,8 +2,12 @@ import { fromBase64Url, toBase64Url, verifyMLDSA65 } from '../../auth/crypto.ts'
 import { AccessDocument, DATA_ENCRYPTION_MAGIC, EncryptedObjectHeader } from '../../schema/storage.ts'
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
+const DATA_ENCRYPTION_MAGIC_BYTES = textEncoder.encode(DATA_ENCRYPTION_MAGIC)
 
-const arrayBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+const arrayBuffer = (bytes: Uint8Array): ArrayBuffer =>
+  bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+    ? bytes.buffer
+    : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer)
 const cryptoBytes = (data: Uint8Array | string) => arrayBuffer(typeof data === 'string' ? textEncoder.encode(data) : data)
 
 export const canonicalJSON = (value: unknown): string => {
@@ -69,7 +73,7 @@ export const verifyAccessDocument = async (document: AccessDocument) => {
 }
 
 export const decodeEncryptedObject = (bytes: Uint8Array) => {
-  const magic = textEncoder.encode(DATA_ENCRYPTION_MAGIC)
+  const magic = DATA_ENCRYPTION_MAGIC_BYTES
   if (bytes.length < magic.length + 4) throw new Error('encrypted object is too short')
 
   for (let i = 0; i < magic.length; i++) {
@@ -81,8 +85,8 @@ export const decodeEncryptedObject = (bytes: Uint8Array) => {
   const headerEnd = headerStart + headerLength
   if (headerEnd > bytes.length) throw new Error('invalid encrypted object header length')
 
-  const header = EncryptedObjectHeader.parse(JSON.parse(textDecoder.decode(bytes.slice(headerStart, headerEnd))))
-  const ciphertext = bytes.slice(headerEnd)
+  const header = EncryptedObjectHeader.parse(JSON.parse(textDecoder.decode(bytes.subarray(headerStart, headerEnd))))
+  const ciphertext = bytes.subarray(headerEnd)
 
   return { header, ciphertext }
 }

@@ -141,7 +141,8 @@ async function readSource(url: string, parser: RinexParser, fetcher: typeof fetc
     rest = lines.pop() ?? ''
     for (const line of lines) parser.line(line)
   }
-  if (rest) parser.line(rest)
+  const tail = rest + decoder.decode()
+  if (tail) parser.line(tail)
   return parser
 }
 
@@ -169,6 +170,8 @@ export async function loadOrbits(now = Date.now(), fetcher: typeof fetch = fetch
   return result
 }
 
+let inflightOrbits: Promise<Response> | undefined
+
 /** Public data without a device identity, so the service does not learn which device starts. */
 export async function orbitsRequest(request: Request, env: Pick<Env, 'GNSS_RATE_LIMITER'>, load: () => Promise<Uint8Array> = loadOrbits) {
   if (request.method !== 'GET') return errorResponse('method_not_allowed', 'Method not allowed')
@@ -179,14 +182,25 @@ export async function orbitsRequest(request: Request, env: Pick<Env, 'GNSS_RATE_
   const key = new URL(GNSS_EPHEMERIS_PATH, request.url).href
   const cached = await cache?.match(key)
   if (cached) return cached
-  let response: Response
-  try {
-    response = new Response((await load()) as BodyInit, { headers: { 'content-type': GNSS_EPHEMERIS_CONTENT_TYPE, 'cache-control': `public, max-age=${CACHE_SECONDS}` } })
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : 'Orbits failed')
-    // Cache failures briefly, so an outage does not send each device to the source.
-    response = errorResponse('unavailable', 'Orbits are unavailable', { retryAfter: 600 }, { 'cache-control': `public, max-age=${FAILURE_CACHE_SECONDS}` })
+
+  const fetchFresh = async (): Promise<Response> => {
+    let response: Response
+    try {
+      response = new Response((await load()) as BodyInit, { headers: { 'content-type': GNSS_EPHEMERIS_CONTENT_TYPE, 'cache-control': `public, max-age=${CACHE_SECONDS}` } })
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : 'Orbits failed')
+      // Cache failures briefly, so an outage does not send each device to the source.
+      response = errorResponse('unavailable', 'Orbits are unavailable', { retryAfter: 600 }, { 'cache-control': `public, max-age=${FAILURE_CACHE_SECONDS}` })
+    }
+    await cache?.put(key, response.clone())
+    return response
   }
-  await cache?.put(key, response.clone())
-  return response
+
+  if (load !== loadOrbits) return fetchFresh()
+  if (!inflightOrbits) {
+    inflightOrbits = fetchFresh().finally(() => {
+      inflightOrbits = undefined
+    })
+  }
+  return (await inflightOrbits).clone()
 }

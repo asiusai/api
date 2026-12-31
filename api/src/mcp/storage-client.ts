@@ -15,15 +15,19 @@ import {
   STORAGE_PROTOCOL,
   type WrappedAccessKey,
 } from '../../../schema/storage.ts'
-import { canonicalJSON, decodeEncryptedObject, verifyAccessDocument } from '../../../storage/src/crypto.ts'
+import { canonicalJSON, decodeEncryptedObject, sha256Base64Url, verifyAccessDocument } from '../../../storage/src/crypto.ts'
 import type { DurableObjectNamespace } from '@cloudflare/workers-types'
 import { signAgentMessage, type AgentIdentity } from './token.ts'
 
 const DEFAULT_STORAGE_ORIGIN = 'https://storage.asius.ai'
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: true })
+const DATA_ENCRYPTION_MAGIC_BYTES = textEncoder.encode(DATA_ENCRYPTION_MAGIC)
 
-const arrayBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+const arrayBuffer = (bytes: Uint8Array): ArrayBuffer =>
+  bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+    ? bytes.buffer
+    : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer)
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
@@ -62,12 +66,11 @@ async function unwrapGrant(grant: WrappedAccessKey, owner: string, identity: Age
   }
 }
 
-async function decryptObject(bytes: Uint8Array, expectedOwner: string, expectedPath: string, folderKeyFor: (keyId: string) => Promise<Uint8Array>): Promise<Uint8Array> {
+async function decryptObject(bytes: Uint8Array, expectedOwner: string, expectedPath: string, folderHkdfKeyFor: (keyId: string) => Promise<CryptoKey>): Promise<Uint8Array> {
   const { header, ciphertext } = decodeEncryptedObject(bytes)
   const parsed = EncryptedObjectHeader.parse(header)
   if (parsed.owner !== expectedOwner || parsed.path !== expectedPath) throw new Error('Encrypted object path or owner mismatch')
-  const folderKey = await folderKeyFor(parsed.keyId)
-  const hkdfKey = await crypto.subtle.importKey('raw', arrayBuffer(folderKey), 'HKDF', false, ['deriveKey'])
+  const hkdfKey = await folderHkdfKeyFor(parsed.keyId)
   const objectKey = await crypto.subtle.deriveKey(
     {
       name: 'HKDF',
@@ -83,7 +86,7 @@ async function decryptObject(bytes: Uint8Array, expectedOwner: string, expectedP
   const plain = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: arrayBuffer(fromBase64Url(parsed.iv)), additionalData: textEncoder.encode(canonicalJSON(parsed)) },
     objectKey,
-    arrayBuffer(ciphertext),
+    ciphertext as unknown as BufferSource,
   )
   if (plain.byteLength !== parsed.plaintextLength) throw new Error('Decrypted object length mismatch')
   return new Uint8Array(plain)
@@ -109,6 +112,7 @@ export async function resolveStorageOrigin(device: string, registry: DurableObje
 export class AgentStorageClient {
   private accessPromise?: Promise<AccessDocument>
   private folderKeys = new Map<string, Uint8Array>()
+  private folderHkdfKeys = new Map<string, CryptoKey>()
 
   constructor(
     readonly baseUrl: string,
@@ -170,8 +174,8 @@ export class AgentStorageClient {
     }
   }
 
-  private async folderKey(keyId: string): Promise<Uint8Array> {
-    const cached = this.folderKeys.get(keyId)
+  private async folderHkdfKey(keyId: string): Promise<CryptoKey> {
+    const cached = this.folderHkdfKeys.get(keyId)
     if (cached) return cached
     const doc = await this.getAccess()
     const keyEntry = doc.keys.find((k) => k.id === keyId)
@@ -179,14 +183,16 @@ export class AgentStorageClient {
     if (!grant) throw new Error(`This agent does not have storage decryption access for key ${keyId}`)
     const raw = await unwrapGrant(grant, this.owner, this.identity)
     this.folderKeys.set(keyId, raw)
-    return raw
+    const hkdfKey = await crypto.subtle.importKey('raw', arrayBuffer(raw), 'HKDF', false, ['deriveKey'])
+    this.folderHkdfKeys.set(keyId, hkdfKey)
+    return hkdfKey
   }
 
   private async openSummary(entry: { recordingId: string; encryption?: string; summary?: RecordingSummary; encryptedSummary?: string }): Promise<RecordingSummary | null> {
     if (entry.summary) return RecordingSummary.parse(entry.summary)
     if (!entry.encryptedSummary) return null
     const bytes = fromBase64Url(entry.encryptedSummary)
-    const plain = await decryptObject(bytes, this.owner, `recordings/${entry.recordingId}/summary.json`, (id) => this.folderKey(id))
+    const plain = await decryptObject(bytes, this.owner, `recordings/${entry.recordingId}/summary.json`, (id) => this.folderHkdfKey(id))
     return RecordingSummary.parse(JSON.parse(textDecoder.decode(plain)))
   }
 
@@ -248,7 +254,7 @@ export class AgentStorageClient {
     return files
   }
 
-  async downloadFile(recordingId: string, file: string): Promise<Uint8Array> {
+  async downloadFile(recordingId: string, file: string, expected?: { encryption?: string; checksumSha256?: string }): Promise<Uint8Array> {
     const objectPath = `recordings/${recordingId}/files/${file}`
     const urls = DownloadUrls.parse(await (await this.request('POST', `/v1/${this.owner}/downloads/presign`, { paths: [objectPath] })).json())
     const entry = urls.urls[0]
@@ -257,15 +263,23 @@ export class AgentStorageClient {
     const response = await doFetch(entry.url, { method: entry.method, headers: entry.headers })
     if (!response.ok) throw new Error(`Failed to download ${file} (${response.status})`)
     const bytes = new Uint8Array(await response.arrayBuffer())
-    const magic = textEncoder.encode(DATA_ENCRYPTION_MAGIC)
-    const isEncrypted = bytes.length >= magic.length && magic.every((b, idx) => bytes[idx] === b)
-    if (!isEncrypted) return bytes
-    return decryptObject(bytes, this.owner, objectPath, (id) => this.folderKey(id))
+    if (expected?.checksumSha256 && (await sha256Base64Url(bytes)) !== expected.checksumSha256) {
+      throw new Error(`Checksum mismatch for ${file}`)
+    }
+    const hasMagic = bytes.length >= DATA_ENCRYPTION_MAGIC_BYTES.length && DATA_ENCRYPTION_MAGIC_BYTES.every((b, idx) => bytes[idx] === b)
+    if (expected) {
+      if (expected.encryption === NO_ENCRYPTION) return bytes
+      if (!hasMagic) throw new Error(`Expected encrypted object for ${file}`)
+      return decryptObject(bytes, this.owner, objectPath, (id) => this.folderHkdfKey(id))
+    }
+    if (!hasMagic) return bytes
+    return decryptObject(bytes, this.owner, objectPath, (id) => this.folderHkdfKey(id))
   }
 
   close() {
     for (const key of this.folderKeys.values()) key.fill(0)
     this.folderKeys.clear()
+    this.folderHkdfKeys.clear()
   }
 }
 

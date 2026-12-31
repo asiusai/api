@@ -5,6 +5,7 @@ import { xwing } from '../../auth/pqc.ts'
 import { relayChallenge } from '../../auth/relay-auth.ts'
 import { canonicalJSON } from '../../schema/request-proof.ts'
 import { DATA_ENCRYPTION_MAGIC, STORAGE_PROTOCOL } from '../../schema/storage.ts'
+import { sha256Base64Url } from '../../storage/src/crypto.ts'
 import * as Log from '../src/mcp/capnp/log.capnp.ts'
 import type { RelaySocket } from '../src/mcp/device-client.ts'
 import { analyzeLogSegment, listLogServices, queryCan, queryLog } from '../src/mcp/log-parser.ts'
@@ -531,9 +532,21 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
       return out
     }
 
-    const summaryJson = encoder.encode(JSON.stringify({ v: 1, recordingId: 'route_1', program: 'openpilot', status: 'complete', startTime: 1700000000000, durationSeconds: 60 }))
+    const summaryJson = encoder.encode(
+      JSON.stringify({
+        v: 1,
+        recordingId: 'route_1',
+        program: 'openpilot',
+        status: 'complete',
+        startTime: 1700000000000,
+        durationSeconds: 60,
+        data: { distanceMeters: 1234, coords: [[0, 59.4, 24.7], [10, 59.41, 24.71]], startLocation: 'Tallinn' },
+      }),
+    )
     const encryptedSummary = toBase64Url(await encryptObj('recordings/route_1/summary.json', summaryJson))
     const encryptedLog = await encryptObj('recordings/route_1/files/0/qlog', buildSampleLog())
+    const encryptedLogSha = await sha256Base64Url(encryptedLog)
+    let logPayloadOverride: Uint8Array | undefined
 
     const fakeFetch = async (input: RequestInfo | URL) => {
       const url = new URL(String(input))
@@ -546,14 +559,14 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
       }
       if (url.pathname === `/v1/${deviceId.publicKey}/recordings/route_1/files`) {
         return Response.json({
-          files: [{ path: 'recordings/route_1/files/0/qlog', file: '0/qlog', contentType: 'application/octet-stream', plaintextLength: 100, storedLength: encryptedLog.byteLength, checksumSha256: 'A'.repeat(43), uploadedAt: 1 }],
+          files: [{ path: 'recordings/route_1/files/0/qlog', file: '0/qlog', contentType: 'application/octet-stream', plaintextLength: 100, storedLength: encryptedLog.byteLength, checksumSha256: encryptedLogSha, uploadedAt: 1 }],
           cursor: null,
         })
       }
       if (url.pathname === `/v1/${deviceId.publicKey}/downloads/presign`) {
         return Response.json({ urls: [{ method: 'GET', url: 'https://storage.test/blob/0/qlog', headers: {}, expiresAt: Date.now() + 60_000, path: 'recordings/route_1/files/0/qlog' }] })
       }
-      if (url.pathname === '/blob/0/qlog') return new Response(encryptedLog)
+      if (url.pathname === '/blob/0/qlog') return new Response((logPayloadOverride ?? encryptedLog) as BodyInit)
       return new Response('not found', { status: 404 })
     }
 
@@ -611,12 +624,25 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
     expect(parseTool(exec).stdout).toBe('ran:uname -a')
 
     const routes = await callMcp({ method: 'tools/call', params: { name: 'list_routes', arguments: {} } })
-    expect(parseTool(routes).routes[0].recordingId).toBe('route_1')
+    const routesData = parseTool(routes)
+    expect(routesData.routes[0].recordingId).toBe('route_1')
+    expect(routesData.routes[0].summary.distanceMeters).toBe(1234)
+    expect(routesData.routes[0].summary.startLocation).toBe('Tallinn')
+    expect(routesData.routes[0].summary.coordsCount).toBe(2)
 
     const analysis = await callMcp({ method: 'tools/call', params: { name: 'analyze_route', arguments: { route_id: 'route_1' } } })
     const analysisData = parseTool(analysis)
+    expect(analysisData.summary.data.coords).toBeUndefined()
+    expect(analysisData.summary.data.coordsCount).toBe(2)
     expect(analysisData.segments[0].speedMps.max).toBe(20)
     expect(analysisData.segments[0].errors[0].message).toContain('test fault')
+
+    // Tampered blob fails checksum verification rather than silently downgrading to plaintext.
+    logPayloadOverride = buildSampleLog()
+    const tampered = await callMcp({ method: 'tools/call', params: { name: 'analyze_route', arguments: { route_id: 'route_1' } } })
+    expect(tampered.result.isError).toBe(true)
+    expect(tampered.result.content[0].text).toContain('Checksum mismatch')
+    logPayloadOverride = undefined
 
     // Segment 1 log where initData is at t=0 and segment events start at t=60s reports segment-relative t=0..2 and routeOffsetSec=60.
     const seg1Init = new capnp.Message()

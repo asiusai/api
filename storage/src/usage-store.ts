@@ -58,9 +58,28 @@ const usagePath = (owner: string) => `${owner}/usage.json`
 const recordingForPath = (path: string) => /^recordings\/([^/]+)\//.exec(path)?.[1]
 export const publicationPath = (recordingId: string) => `recordings/${recordingId}/publication.json`
 const filesPrefix = (recordingId: string) => `recordings/${recordingId}/files/`
-const sumObjects = (objects: AccountedObject[]) =>
-  objects.reduce((sum, object) => ({ usedBytes: sum.usedBytes + object.size, reservedBytes: sum.reservedBytes + Math.max(0, (object.pending?.size ?? 0) - object.size) }), { usedBytes: 0, reservedBytes: 0 })
-const totals = (state: Usage) => sumObjects(Object.values(state.objects))
+const sumObjects = (objects: AccountedObject[]) => {
+  let usedBytes = 0
+  let reservedBytes = 0
+  for (let i = 0; i < objects.length; i++) {
+    const object = objects[i]!
+    usedBytes += object.size
+    const extra = (object.pending?.size ?? 0) - object.size
+    if (extra > 0) reservedBytes += extra
+  }
+  return { usedBytes, reservedBytes }
+}
+const totals = (state: Usage) => {
+  let usedBytes = 0
+  let reservedBytes = 0
+  for (const key in state.objects) {
+    const object = state.objects[key]!
+    usedBytes += object.size
+    const extra = (object.pending?.size ?? 0) - object.size
+    if (extra > 0) reservedBytes += extra
+  }
+  return { usedBytes, reservedBytes }
+}
 
 // One conditional R2 object serializes byte reservations and preserved/deletion decisions.
 // The object inventory remains authoritative for downloads and file metadata.
@@ -113,9 +132,9 @@ export class UsageStore {
     return this.load()
   }
 
-  private async change<T>(update: (state: Usage) => T): Promise<T> {
+  private async change<T>(update: (state: Usage) => T, initial?: { state: Usage; etag: string }): Promise<T> {
     for (let attempt = 0; attempt < 30; attempt++) {
-      const { state, etag } = await this.load()
+      const { state, etag } = attempt === 0 && initial ? initial : await this.load()
       const value = update(state)
       const text = JSON.stringify(state)
       // Bound control-plane work even for a device sending many tiny files.
@@ -205,7 +224,15 @@ export class UsageStore {
       .filter(([, object]) => object.pending)
       .map(([path, object]): UsagePending => ({ path, bytes: object.pending!.size, expiresAt: object.pending!.expiresAt }))
       .sort((a, b) => a.path.localeCompare(b.path))
-    const lastRecording = Math.max(0, ...recordings.map((recording) => recording.createdAt))
+    let lastRecording = 0
+    let recordingCount = 0
+    let preservedCount = 0
+    for (let i = 0; i < recordings.length; i++) {
+      const recording = recordings[i]!
+      if (recording.createdAt > lastRecording) lastRecording = recording.createdAt
+      if (!recording.deleted) recordingCount++
+      if (recording.preserved) preservedCount++
+    }
     return {
       owner: this.owner,
       indexed: saved !== undefined,
@@ -214,8 +241,8 @@ export class UsageStore {
       customLimitBytes: state.policy?.limitBytes ?? null,
       blocked: state.policy?.blocked === true,
       policyUpdatedAt: state.policy?.updatedAt ?? null,
-      recordingCount: recordings.filter((recording) => !recording.deleted).length,
-      preservedCount: recordings.filter((recording) => recording.preserved).length,
+      recordingCount,
+      preservedCount,
       lastWriteAt: state.lastWriteAt ?? (lastRecording || null),
       recordings,
       pending,
@@ -228,21 +255,22 @@ export class UsageStore {
     if (state.recordings[recordingId]?.deleted) fail('recording_deleted', 'Recording is deleted')
   }
 
-  private async reserve(path: string, pending: Pending, recordingId?: string) {
+  private async reserve(path: string, pending: Pending, recordingId?: string, initial?: { state: Usage; etag: string }) {
     return this.change((state) => {
       if (recordingId && state.recordings[recordingId]?.deleted) return fail('recording_deleted', 'Recording is deleted')
       const object = state.objects[path] ?? { size: 0 }
       if (object.pending) return fail('conflict', 'An upload for this file is pending. Please retry.')
-      const before = totals(state)
+      const delta = Math.max(0, pending.size - object.size)
+      // A block keeps stored data, reads, and deletion. It refuses every write that needs more space.
+      if (delta > 0) {
+        if (state.policy?.blocked) return fail('uploads_blocked', UPLOAD_BLOCKED_MESSAGE)
+        const before = totals(state)
+        if (before.usedBytes + before.reservedBytes + delta > this.limitOf(state)) return fail('storage_full', STORAGE_FULL_MESSAGE)
+      }
       object.pending = pending
       state.objects[path] = object
-      const after = totals(state)
-      const grows = after.usedBytes + after.reservedBytes > before.usedBytes + before.reservedBytes
-      // A block keeps stored data, reads, and deletion. It refuses every write that needs more space.
-      if (grows && state.policy?.blocked) return fail('uploads_blocked', UPLOAD_BLOCKED_MESSAGE)
-      if (grows && after.usedBytes + after.reservedBytes > this.limitOf(state)) return fail('storage_full', STORAGE_FULL_MESSAGE)
       return pending
-    })
+    }, initial)
   }
 
   private async settle(path: string, id: string, recordingId?: string) {
@@ -261,9 +289,9 @@ export class UsageStore {
 
   // Persist the small server write as an intent. A later request can safely finish
   // the same conditional write after a Worker crash, without releasing bytes early.
-  async writeText(path: string, text: string, etag: string | undefined, metadata: Record<string, string>, recordingId: string) {
-    await this.recover(path)
-    const pending = await this.reserve(path, { id: crypto.randomUUID(), size: sizeOf(text), expiresAt: this.now() + 60_000, etag, text, metadata }, recordingId)
+  async writeText(path: string, text: string, etag: string | undefined, metadata: Record<string, string>, recordingId: string, initial?: { state: Usage; etag: string }) {
+    const loaded = initial ?? (await this.recover(path))
+    const pending = await this.reserve(path, { id: crypto.randomUUID(), size: sizeOf(text), expiresAt: this.now() + 60_000, etag, text, metadata }, recordingId, loaded)
     const ok = await this.storage.putTextIfMatch(`${this.owner}/${path}`, text, etag, metadata)
     await this.settle(path, pending.id, path === summaryPath(recordingId) ? recordingId : undefined)
     return ok
@@ -271,8 +299,9 @@ export class UsageStore {
 
   async reserveUpload(path: string, size: number, checksum: string, expiresIn: number, existingEtag?: string) {
     this.requireAllowed()
-    await this.recover(path)
-    const saved = (await this.load()).state.objects[path]?.pending
+    const recovered = await this.recover(path)
+    const loaded = recovered ?? (await this.load())
+    const saved = loaded.state.objects[path]?.pending
     // Exact retries reuse one reservation, including interrupted replacements.
     if (saved?.checksum === checksum && saved.size === size && saved.etag) {
       return this.change((state) => {
@@ -281,9 +310,9 @@ export class UsageStore {
         if (pending?.id !== saved.id) return fail('conflict', 'Upload changed. Please retry.')
         pending.expiresAt = this.now() + expiresIn * 1000 + 30_000
         return pending
-      })
+      }, loaded)
     }
-    const pending = await this.reserve(path, { id: crypto.randomUUID(), size: Math.max(size, 36), checksum, expiresAt: this.now() + expiresIn * 1000 + 30_000, etag: existingEtag }, recordingForPath(path))
+    const pending = await this.reserve(path, { id: crypto.randomUUID(), size: Math.max(size, 36), checksum, expiresAt: this.now() + expiresIn * 1000 + 30_000, etag: existingEtag }, recordingForPath(path), loaded)
     let etag = existingEtag
     if (!etag) {
       const key = `${this.owner}/${path}`
@@ -311,28 +340,31 @@ export class UsageStore {
     if (pending?.checksum === checksum) await this.settle(path, pending.id)
   }
 
-  async recover(path: string) {
-    const { state } = await this.load()
-    const pending = state.objects[path]?.pending
-    if (!pending) return
+  async recover(path: string): Promise<{ state: Usage; etag: string } | undefined> {
+    const loaded = await this.load()
+    const pending = loaded.state.objects[path]?.pending
+    if (!pending) return loaded
     const key = `${this.owner}/${path}`
     if (pending.text !== undefined) {
       await this.storage.putTextIfMatch(key, pending.text, pending.etag, pending.metadata)
       await this.settle(path, pending.id, pending.metadata?.recording)
-      return
+      return undefined
     }
     const actual = await this.storage.head(key)
     if (actual && actual.checksumSha256 === pending.checksum && actual.size === pending.size) {
       await this.settle(path, pending.id)
+      return undefined
     } else if (pending.expiresAt <= this.now() && (!actual || actual.metadata?.reservation === pending.id)) {
       // Fence a first-upload placeholder before dropping its reservation. All
       // previously signed requests require its old ETag and can no longer commit.
-      if (actual && !(await this.storage.putTextIfMatch(key, crypto.randomUUID(), actual.etag, { reservation: pending.id }))) return
+      if (actual && !(await this.storage.putTextIfMatch(key, crypto.randomUUID(), actual.etag, { reservation: pending.id }))) return undefined
       if (actual) await this.storage.delete(key)
       await this.settle(path, pending.id)
+      return undefined
     }
     // A failed replacement keeps its reservation and original recording. An exact
     // retry or recording deletion releases it. Never guess that an in-flight PUT ended.
+    return loaded
   }
 
   async deleteRecording(recordingId: string, deletion?: { text: string; etag: string; plain?: boolean }, onlyExpired = false) {

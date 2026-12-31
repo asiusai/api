@@ -58,6 +58,7 @@ export const requireClaim = async (storage: StorageDriver, owner: string, record
   return found
 }
 
+const textEncoder = new TextEncoder()
 const parseSummaryWrite = (owner: string, recordingId: string, value: unknown, deleted: boolean) => {
   if (value && typeof value === 'object' && 'summary' in value) {
     const body = PlainSummaryWrite.safeParse(value)
@@ -65,7 +66,7 @@ const parseSummaryWrite = (owner: string, recordingId: string, value: unknown, d
     // The summary must name the same recording. Only manual deletion writes a deleted summary.
     if (body.data.summary.recordingId !== recordingId || (body.data.summary.status === 'deleted') !== deleted) return fail('bad_request', 'Invalid recording summary')
     const text = JSON.stringify(body.data.summary)
-    if (new TextEncoder().encode(text).length > MAX_SUMMARY_BYTES) return fail('payload_too_large', 'Summary is too large')
+    if (textEncoder.encode(text).length > MAX_SUMMARY_BYTES) return fail('payload_too_large', 'Summary is too large')
     return { plain: true, text, etag: body.data.etag }
   }
   const body = EncryptedSummaryWrite.safeParse(value)
@@ -92,8 +93,12 @@ export const writeSummary = async (storage: StorageDriver, owner: string, record
   const body = parseSummaryWrite(owner, recordingId, value, deleted)
   const path = summaryPath(recordingId)
   const key = `${owner}/${path}`
-  await usage.recover(path)
-  await usage.assertActive(recordingId)
+  const loaded = await usage.recover(path)
+  if (loaded) {
+    if (loaded.state.recordings[recordingId]?.deleted) fail('recording_deleted', 'Recording is deleted')
+  } else {
+    await usage.assertActive(recordingId)
+  }
   const current = await storage.getTextVersion(key)
   if (current?.metadata?.deleted === 'true') return fail('recording_deleted', 'Recording is deleted')
   if (deleted && !current) return fail('not_found', 'Recording not found')
@@ -106,12 +111,12 @@ export const writeSummary = async (storage: StorageDriver, owner: string, record
   }
   const created = current?.metadata?.created ?? String(usage.now())
   const metadata = { recording: recordingId, created, deleted: 'false', ...(body.plain ? { encryption: NO_ENCRYPTION } : {}) }
-  if (!(await usage.writeText(path, body.text, current?.etag, metadata, recordingId))) {
+  if (!(await usage.writeText(path, body.text, current?.etag, metadata, recordingId, loaded))) {
     const latest = await storage.head(key)
     return fail('precondition_failed', 'Summary changed', latest?.etag ? { etag: latest.etag } : {})
   }
-  await ensureIndexed(storage, owner, recordingId, metadata)
-  return Response.json({ etag: (await storage.head(key))!.etag })
+  const [, updated] = await Promise.all([ensureIndexed(storage, owner, recordingId, metadata), storage.head(key)])
+  return Response.json({ etag: updated!.etag })
 }
 
 export const entryOf = (recordingId: string, info: { etag?: string; updatedAt: number; metadata?: Record<string, string> }): RecordingEntry => ({

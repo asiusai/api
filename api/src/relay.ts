@@ -40,12 +40,31 @@ const AUTH_TIMEOUT_MS = 5_000
 const ADMIT_TIMEOUT_MS = 15_000
 const MAX_ALLOWLIST = 64
 const ADMISSION_HEX = /^[a-f0-9]{64}$/
+const AUTH_TAG = /^[A-Za-z0-9_-]{43}$/
 
 const DEVICE_RELAY_PATH = /^\/v1\/devices\/([^/]+)\/relay\/([^/]+)$/
 const PAIRING_PATH = /^\/v1\/pairing\/([^/]+)\/([^/]+)$/
 
 const encoder = new TextEncoder()
-const byteLength = (text: string) => encoder.encode(text).byteLength
+
+/** Exact UTF-8 byte length matching TextEncoder without allocating a Uint8Array per frame. */
+export function utf8ByteLength(text: string): number {
+  let bytes = text.length
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) continue
+    if (code < 0x800) {
+      bytes += 1
+    } else {
+      bytes += 2
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1)
+        if (next >= 0xdc00 && next <= 0xdfff) i++
+      }
+    }
+  }
+  return bytes
+}
 
 async function ephemeralIpHash(salt: string, ip: string): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(`${salt}:${ip}`)))
@@ -99,22 +118,23 @@ export class Peer {
       this.alarmAt = target
     }
   }
-  private sockets() {
-    return this.ctx.getWebSockets().filter((ws) => ws.readyState === 1)
-  }
-  private owner() {
-    return this.sockets().find((ws) => {
+  private owner(): Socket | undefined {
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== 1) continue
       const s = this.attachment(ws)
-      return s.authenticated && s.admitted && s.id === s.room
-    })
+      if (s.authenticated && s.admitted && s.id === s.room) return ws
+    }
+    return undefined
   }
   private send(ws: Socket, message: object, data = false, source?: Socket) {
     if (ws.readyState !== 1) return
     const s = this.attachment(ws)
     const text = JSON.stringify(data ? { ...message, delivery: s.sent + 1 } : message)
-    const bytes = byteLength(text)
+    const bytes = utf8ByteLength(text)
     if (data) {
-      if (s.pending.length >= 32 || s.pending.reduce((sum, entry) => sum + entry[1], 0) + bytes > 1024 * 1024) {
+      let pendingBytes = 0
+      for (const entry of s.pending) pendingBytes += entry[1]
+      if (s.pending.length >= 32 || pendingBytes + bytes > 1024 * 1024) {
         // An app must not disconnect the device by filling its receive queue.
         this.remove(source ?? ws, 1013, 'Receiver is too slow')
         return
@@ -138,13 +158,15 @@ export class Peer {
     this.saveAttachment(ws, s)
     this.sessions.delete(ws)
     try {
-      ws.close([1005, 1006, 1015].includes(code) ? 1000 : code, reason)
+      ws.close(code === 1005 || code === 1006 || code === 1015 ? 1000 : code, reason)
     } catch {
       /* Already closed. */
     }
     if (wasOwner) {
       // An old owner's close callback cannot close a replacement owner's clients.
-      for (const client of this.sockets()) if (this.attachment(client).owner === s.challenge) this.remove(client, 1012, 'Owner disconnected')
+      for (const client of this.ctx.getWebSockets()) {
+        if (client.readyState === 1 && this.attachment(client).owner === s.challenge) this.remove(client, 1012, 'Owner disconnected')
+      }
     } else if (notify) {
       const owner = this.owner()
       if (owner && this.attachment(owner).challenge === s.owner) this.send(owner, { type: 'leave', connection: s.challenge, from: s.id })
@@ -162,7 +184,6 @@ export class Peer {
       return errorResponse('expired', 'Pairing code expired')
     }
     if (id !== room && !owner) return errorResponse('device_offline', 'Device is offline')
-    const sockets = this.sockets()
     const isOwner = id === room
     if (!isOwner && !handoff) {
       const al = this.attachment(owner!).allowlist
@@ -172,22 +193,29 @@ export class Peer {
     }
     const clientIp = request.headers.get('X-Client-Ip')
     const ipHash = clientIp ? await ephemeralIpHash(this.ipSalt, clientIp) : undefined
-    const unadmittedGuests = sockets.filter((ws) => {
+    let openSockets = 0
+    let unadmittedGuests = 0
+    let unadmittedOwners = 0
+    let sameIp = 0
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== 1) continue
+      openSockets++
       const s = this.attachment(ws)
-      return !s.admitted && s.id !== s.room
-    })
-    const unadmittedOwners = sockets.filter((ws) => {
-      const s = this.attachment(ws)
-      return !s.admitted && s.id === s.room
-    })
+      if (s.admitted) continue
+      if (s.id === s.room) {
+        unadmittedOwners++
+      } else {
+        unadmittedGuests++
+        if (ipHash && s.ipHash === ipHash) sameIp++
+      }
+    }
     // Reserve owner reconnect slots so guest floods cannot block the device from connecting.
     if (isOwner) {
-      if (unadmittedOwners.length >= (handoff ? 1 : 2)) return errorResponse('rate_limited', 'Room is busy', { retryAfter: 5 })
+      if (unadmittedOwners >= (handoff ? 1 : 2)) return errorResponse('rate_limited', 'Room is busy', { retryAfter: 5 })
     } else {
       // Only a pairing handoff limits unadmitted guests (one at a time). Allowlisted guests (app, SSH) may open
       // many sessions at once, for example parallel scp; the room cap and the per-IP connection limiter still apply.
-      const sameIp = ipHash ? unadmittedGuests.filter((ws) => this.attachment(ws).ipHash === ipHash).length : 0
-      if (sockets.length >= (handoff ? 2 : 64) || (handoff && (unadmittedGuests.length >= 1 || sameIp >= 1))) {
+      if (openSockets >= (handoff ? 2 : 64) || (handoff && (unadmittedGuests >= 1 || sameIp >= 1))) {
         return errorResponse('rate_limited', 'Room is busy', { retryAfter: 5 })
       }
     }
@@ -219,7 +247,7 @@ export class Peer {
   async webSocketMessage(ws: Socket, data: string | ArrayBuffer) {
     if (ws.readyState !== 1) return
     if (typeof data !== 'string' || data.length > MAX_MESSAGE) return this.remove(ws, 1009, 'Message too large')
-    const dataBytes = byteLength(data)
+    const dataBytes = utf8ByteLength(data)
     if (dataBytes > MAX_MESSAGE) return this.remove(ws, 1009, 'Message too large')
     const json = parseJSON(data)
     if (!json) return this.remove(ws, 1008, 'Invalid message')
@@ -279,8 +307,9 @@ export class Peer {
     if (!s.admitted) return this.remove(ws, 1008, 'Admission required')
     const owner = this.owner()
     if (!owner || (s.id !== s.room && this.attachment(owner).challenge !== s.owner)) return this.remove(ws, 1012, 'Owner disconnected')
-    if (Date.now() - s.window >= 1000) {
-      s.window = Date.now()
+    const now = Date.now()
+    if (now - s.window >= 1000) {
+      s.window = now
       s.messages = 0
       s.bytes = 0
     }
@@ -290,13 +319,13 @@ export class Peer {
     if (json.type === 'ack') {
       if (!Number.isSafeInteger(json.delivery) || json.delivery < 1 || json.delivery > s.sent) return this.remove(ws, 1008, 'Invalid acknowledgement')
       s.pending = s.pending.filter(([n]) => n > json.delivery)
-      if (ws === owner) s.lastSeen = Date.now()
+      if (ws === owner) s.lastSeen = now
       this.saveAttachment(ws, s)
       return
     }
     if (!Number.isSafeInteger(json.sequence) || json.sequence <= s.sequence) return this.remove(ws, 1008, 'Invalid sequence')
     s.sequence = json.sequence
-    if (ws === owner) s.lastSeen = Date.now()
+    if (ws === owner) s.lastSeen = now
     if (ws === owner && !s.handoffUntil && json.type === 'allowlist') {
       if (
         !Array.isArray(json.peers) ||
@@ -313,11 +342,19 @@ export class Peer {
     }
     this.saveAttachment(ws, s)
     if (ws === owner && (json.type === 'admit' || json.type === 'remove')) {
-      const client = this.sockets().find((candidate) => this.attachment(candidate).challenge === json.connection && this.attachment(candidate).owner === s.challenge)
+      let client: Socket | undefined
+      for (const candidate of this.ctx.getWebSockets()) {
+        if (candidate.readyState !== 1) continue
+        const member = this.attachment(candidate)
+        if (member.challenge === json.connection && member.owner === s.challenge) {
+          client = candidate
+          break
+        }
+      }
       if (!client) return
       if (json.type === 'remove') return this.remove(client, 1008, 'Access denied')
       const member = this.attachment(client)
-      if (!member.authenticated || member.admitted || Date.now() > member.expires) return
+      if (!member.authenticated || member.admitted || now > member.expires) return
       member.admitted = true
       delete member.ipHash
       this.saveAttachment(client, member)
@@ -325,24 +362,19 @@ export class Peer {
       return
     }
     if (json.type === 'status') {
-      if (
-        ws !== owner ||
-        s.handoffUntil ||
-        json.from !== s.id ||
-        !json.payload ||
-        typeof json.payload !== 'object' ||
-        Array.isArray(json.payload) ||
-        !json.auth ||
-        typeof json.auth !== 'object' ||
-        Array.isArray(json.auth) ||
-        Object.keys(json.auth).length > 63 ||
-        Object.values(json.auth).some((tag) => typeof tag !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(tag))
-      )
+      if (ws !== owner || s.handoffUntil || json.from !== s.id || !json.payload || typeof json.payload !== 'object' || Array.isArray(json.payload) || !json.auth || typeof json.auth !== 'object' || Array.isArray(json.auth))
         return this.remove(ws, 1008, 'Invalid status broadcast')
-      for (const client of this.sockets()) {
+      let authCount = 0
+      for (const key in json.auth) {
+        if (!Object.hasOwn(json.auth, key)) continue
+        const tag = json.auth[key]
+        if (++authCount > 63 || typeof tag !== 'string' || !AUTH_TAG.test(tag)) return this.remove(ws, 1008, 'Invalid status broadcast')
+      }
+      for (const client of this.ctx.getWebSockets()) {
+        if (client.readyState !== 1 || client === owner) continue
         const member = this.attachment(client)
         const tag = Object.hasOwn(json.auth, member.challenge) ? json.auth[member.challenge] : undefined
-        if (client !== owner && member.admitted && member.owner === s.challenge && tag) {
+        if (member.admitted && member.owner === s.challenge && tag) {
           this.send(client, { type: 'peer', from: s.id, to: member.id, payload: JSON.stringify({ ...json.payload, tag }) }, true)
         }
       }
@@ -355,11 +387,14 @@ export class Peer {
       return
     }
     // A private response targets one connection, never every copy of an app key.
-    const client = this.sockets().find((candidate) => {
+    for (const candidate of this.ctx.getWebSockets()) {
+      if (candidate.readyState !== 1) continue
       const member = this.attachment(candidate)
-      return member.admitted && member.owner === s.challenge && member.challenge === json.connection && member.id === json.to
-    })
-    if (client) this.send(client, { type: 'peer', from: s.id, to: json.to, payload: json.payload }, true)
+      if (member.admitted && member.owner === s.challenge && member.challenge === json.connection && member.id === json.to) {
+        this.send(candidate, { type: 'peer', from: s.id, to: json.to, payload: json.payload }, true)
+        break
+      }
+    }
   }
   webSocketClose(ws: Socket, code: number, reason: string) {
     this.remove(ws, code, reason)
@@ -371,7 +406,8 @@ export class Peer {
     this.alarmAt = null
     let next = Infinity
     const now = Date.now()
-    for (const ws of this.sockets()) {
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== 1) continue
       const s = this.attachment(ws)
       const expires = s.admitted ? s.handoffUntil : Math.min(s.expires, s.handoffUntil ?? Infinity)
       if (!expires) continue

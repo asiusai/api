@@ -31,11 +31,14 @@ export function toErrorResponse(error: unknown) {
 }
 
 /** Sets the request ID and the fixed security headers on every response of a service. */
-export function withRequestId(response: Response, requestId: string) {
+export function withRequestId(response: Response, requestId: string, extraHeaders?: ReadonlyArray<readonly [string, string]>) {
   if (response.status === 101) return response
   const headers = new Headers(response.headers)
   headers.set(REQUEST_ID_HEADER, requestId)
   headers.set('x-content-type-options', 'nosniff')
   if (!headers.has('cache-control')) headers.set('cache-control', 'no-store')
+  if (extraHeaders) {
+    for (const [name, value] of extraHeaders) headers.set(name, value)
+  }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }

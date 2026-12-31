@@ -50,6 +50,7 @@ const CORS = {
   'access-control-expose-headers': 'retry-after, x-request-id, mcp-session-id, www-authenticate',
   'access-control-max-age': '86400',
 }
+const CORS_ENTRIES: ReadonlyArray<readonly [string, string]> = Object.entries(CORS)
 
 export const API_OPENAPI_INFO = {
   openapi: '3.1.0',
@@ -370,8 +371,6 @@ export default {
       response = toErrorResponse(error)
     }
     if (response.status === 101) return response
-    const headers = new Headers(withRequestId(response, requestId).headers)
-    for (const [name, value] of Object.entries(CORS)) headers.set(name, value)
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+    return withRequestId(response, requestId, CORS_ENTRIES)
   },
 }

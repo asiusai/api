@@ -1,7 +1,7 @@
 import { signingPublicKeyFromPrivateKey } from '../../auth/crypto'
 import { expect, test, spyOn } from 'bun:test'
 import type { DurableObjectState, WebSocket as Socket } from '@cloudflare/workers-types'
-import { Peer } from '../src/relay'
+import { Peer, utf8ByteLength } from '../src/relay'
 import { generateKeypair } from '../../auth/crypto'
 import { signRelayChallenge } from '../../auth/relay-auth'
 
@@ -390,5 +390,27 @@ test('unresponsive dead owner socket is evicted when an allowlisted peer times o
     expect(guest.ws.readyState).toBe(3)
   } finally {
     clock.mockRestore()
+  }
+})
+
+test('utf8ByteLength matches TextEncoder across ASCII, BMP, surrogate pairs, and lone surrogates', () => {
+  const enc = new TextEncoder()
+  const samples = [
+    '',
+    '{"type":"peer","payload":"hello world 123"}',
+    'café naïve résumé',
+    '日本語テスト €100',
+    '🚗🚀🛰️😀',
+    '\uD800',
+    '\uDBFF',
+    '\uDC00',
+    '\uDFFF',
+    'a\uD800b',
+    '\uDC00\uD800',
+    '\uD83D\uD83D\uDE00',
+    '\u007F\u0080\u07FF\u0800\uFFFF',
+  ]
+  for (const sample of samples) {
+    expect(utf8ByteLength(sample)).toBe(enc.encode(sample).byteLength)
   }
 })

@@ -2,17 +2,29 @@ import { describe, expect, test } from 'bun:test'
 import * as capnp from 'capnp-ts'
 import { fromBase64Url, toBase64Url } from '../../auth/crypto.ts'
 import { xwing } from '../../auth/pqc.ts'
+import { registryFetch } from '../../auth/registration.ts'
 import { relayChallenge } from '../../auth/relay-auth.ts'
 import { canonicalJSON } from '../../schema/request-proof.ts'
 import { DATA_ENCRYPTION_MAGIC, STORAGE_PROTOCOL } from '../../schema/storage.ts'
 import { sha256Base64Url } from '../../storage/src/crypto.ts'
 import * as Log from '../src/mcp/capnp/log.capnp.ts'
-import type { RelaySocket } from '../src/mcp/device-client.ts'
+import { RelayConnectError, type RelaySocket } from '../src/mcp/device-client.ts'
 import { analyzeLogSegment, listLogServices, queryCan, queryLog } from '../src/mcp/log-parser.ts'
 import { mcpRequest } from '../src/mcp/server.ts'
+import { AgentStorageClient, resolveStorageOrigin } from '../src/mcp/storage-client.ts'
 import { decodeAgentToken, deriveAgentIdentity, encodeAgentToken, signAgentMessage } from '../src/mcp/token.ts'
 import worker from '../src/worker.ts'
-import { testEnv } from './env.ts'
+import type { Env } from '../src/env.ts'
+import { registerTestDevice, testEnv } from './env.ts'
+
+async function setDeviceStorage(env: Env, device: string, storage: string) {
+  await registerTestDevice(env, device)
+  const response = await registryFetch(env.REGISTRY, 'storage', device, {
+    method: 'PUT',
+    body: JSON.stringify({ storage, issuedAt: Math.floor(Date.now() / 1000) }),
+  })
+  if (!response.ok) throw new Error(`Cannot set storage for ${device}: ${response.status}`)
+}
 
 const encoder = new TextEncoder()
 const toBuffer = (bytes: Uint8Array) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
@@ -463,6 +475,7 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
     const deviceId = deriveAgentIdentity(deviceSeed)
     const agentSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
     const agentId = deriveAgentIdentity(agentSeed)
+    await setDeviceStorage(env, deviceId.publicKey, 'https://storage.test')
     const token = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey, storageHost: 'https://storage.test' })
 
     // Unauthenticated request gets RFC 9728 WWW-Authenticate 401
@@ -671,6 +684,7 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
     const deviceSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
     const deviceId = deriveAgentIdentity(deviceSeed)
     const agentSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    await setDeviceStorage(env, deviceId.publicKey, 'https://storage.test')
     const token = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey, storageHost: 'https://storage.test' })
     const logBytes = buildSampleLog()
     const logSha = await sha256Base64Url(logBytes)
@@ -737,6 +751,386 @@ describe('MCP OAuth 2.1 + Streamable HTTP + Log Parser', () => {
         'recordings/route_multi/files/2/qlog',
       ],
     ])
+  })
+
+  test('OAuth binds granted scopes into access/refresh tokens and enforces scope intersection in tools/list and tools/call', async () => {
+    const { env } = testEnv()
+    const deviceSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const deviceId = deriveAgentIdentity(deviceSeed)
+    const agentSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const agentId = deriveAgentIdentity(agentSeed)
+    const verifier = 's'.repeat(48)
+    const challenge = await pkceChallenge(verifier)
+    const redirectUri = 'https://vertexaisearch.cloud.google.com/oauth-redirect'
+
+    // Register DCR client
+    const reg = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ client_name: 'ScopedClient', redirect_uris: [redirectUri] }),
+      }),
+      env,
+    )
+    const { client_id: clientId } = (await reg.json()) as { client_id: string }
+
+    // Reject unknown-only or overlong scopes
+    const badScope = await worker.fetch(
+      new Request(
+        `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=admin+unknown&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      env,
+    )
+    expect(badScope.status).toBe(400)
+    expect(((await badScope.json()) as { error: string }).error).toBe('invalid_scope')
+
+    const hugeScope = await worker.fetch(
+      new Request(
+        `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent(`storage ${'x'.repeat(300)}`)}&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      env,
+    )
+    expect(hugeScope.status).toBe(400)
+
+    // Authorize with narrowed scope "storage read"
+    const authRes = await worker.fetch(
+      new Request(
+        `https://api.asius.ai/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=read+storage+offline_access&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      env,
+    )
+    expect(authRes.status).toBe(302)
+    const reqId = new URL(authRes.headers.get('location')!).searchParams.get('request')!
+    const completeRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/complete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ request: reqId, seed: agentSeed, device: deviceId.publicKey }),
+      }),
+      env,
+    )
+    const code = new URL(((await completeRes.json()) as { redirectUrl: string }).redirectUrl).searchParams.get('code')!
+    const tokenRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: verifier,
+          client_id: clientId,
+          redirect_uri: redirectUri,
+        }),
+      }),
+      env,
+    )
+    expect(tokenRes.status).toBe(200)
+    const tokens = (await tokenRes.json()) as { access_token: string; refresh_token: string; scope: string }
+    expect(tokens.scope).toBe('storage read')
+    expect(decodeAgentToken(tokens.access_token)?.scopes).toEqual(['storage', 'read'])
+
+    // Refresh preserves scope, allows narrowing, and rejects widening
+    const widenRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, scope: 'storage read write' }),
+      }),
+      env,
+    )
+    expect(widenRes.status).toBe(400)
+    expect(((await widenRes.json()) as { error: string }).error).toBe('invalid_scope')
+
+    const narrowRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, scope: 'storage' }),
+      }),
+      env,
+    )
+    expect(narrowRes.status).toBe(200)
+    const narrowed = (await narrowRes.json()) as { access_token: string; refresh_token: string; scope: string }
+    expect(narrowed.scope).toBe('storage')
+    expect(decodeAgentToken(narrowed.access_token)?.scopes).toEqual(['storage'])
+
+    const keepRes = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: narrowed.refresh_token }),
+      }),
+      env,
+    )
+    expect(keepRes.status).toBe(200)
+    const kept = (await keepRes.json()) as { access_token: string; scope: string }
+    expect(kept.scope).toBe('storage read')
+    expect(decodeAgentToken(kept.access_token)?.scopes).toEqual(['storage', 'read'])
+
+    // Build signed access doc granting device + agent storage access
+    const folderKey = crypto.getRandomValues(new Uint8Array(32))
+    const makeGrant = async (recipient: { publicKey: string; storagePublicKey: string }) => {
+      const { cipherText, sharedSecret } = xwing.encapsulate(fromBase64Url(recipient.storagePublicKey))
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const grantHeader = {
+        v: STORAGE_PROTOCOL,
+        alg: 'XWING-HKDF-SHA384-A256GCM' as const,
+        from: deviceId.publicKey,
+        to: recipient.publicKey,
+        owner: deviceId.publicKey,
+        keyId: 'k1',
+        kem: toBase64Url(cipherText),
+        iv: toBase64Url(iv),
+      }
+      const hkdfKey = await crypto.subtle.importKey('raw', toBuffer(sharedSecret), 'HKDF', false, ['deriveKey'])
+      const wrapKey = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-384', salt: encoder.encode(`asius-data-access-xwing-v1:${deviceId.publicKey}:k1`), info: encoder.encode(`${deviceId.publicKey}:${recipient.publicKey}`) },
+        hkdfKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt'],
+      )
+      const wrapped = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: toBuffer(encoder.encode(canonicalJSON(grantHeader))) }, wrapKey, toBuffer(folderKey)))
+      const { owner: _o, ...grant } = grantHeader
+      return { ...grant, ciphertext: toBase64Url(wrapped) }
+    }
+    const unsignedAccess = {
+      v: STORAGE_PROTOCOL,
+      owner: deviceId.publicKey,
+      signingKey: deviceId.signingPublicKey,
+      version: 1,
+      updatedAt: Date.now(),
+      activeKey: 'k1',
+      keys: [{ id: 'k1', createdAt: Date.now(), grants: [await makeGrant(deviceId), await makeGrant(agentId)] }],
+    }
+    const accessDoc = { ...unsignedAccess, signature: toBase64Url(signAgentMessage(deviceId, encoder.encode(canonicalJSON(unsignedAccess)))) }
+
+    let deviceConnects = 0
+    const deviceRpcCalls: string[] = []
+    const onlineDeps = {
+      fetchImpl: async (input: RequestInfo | URL) => {
+        const url = new URL(String(input))
+        if (url.pathname === `/v1/${deviceId.publicKey}/access`) return Response.json(accessDoc)
+        return new Response('not found', { status: 404 })
+      },
+      relayConnector: () => {
+        const base = fakeEncryptedDevice(deviceSeed, (method) => {
+          deviceRpcCalls.push(method)
+          if (method === 'getCapabilities') return { permissions: { storage: true, read: true, write: true }, os: { version: '0.1', methods: [] }, stack: null }
+          return {}
+        })
+        return async (target: string, caller: string) => {
+          deviceConnects++
+          return base(target, caller)
+        }
+      },
+    }
+
+    const callWith = async (bearer: string, rpc: Record<string, unknown>, deps = onlineDeps) => {
+      const res = await mcpRequest(
+        new Request('https://api.asius.ai/mcp', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...rpc }),
+        }),
+        env,
+        deps,
+      )
+      expect(res.status).toBe(200)
+      return (await res.json()) as { result?: any; error?: any }
+    }
+
+    // Online device has write=true, but token only has "storage read": write tools hidden and blocked
+    const listReadStorage = await callWith(tokens.access_token, { method: 'tools/list' })
+    const readStorageNames = listReadStorage.result.tools.map((t: { name: string }) => t.name)
+    expect(readStorageNames).toContain('list_routes')
+    expect(readStorageNames).toContain('get_device_state')
+    expect(readStorageNames).not.toContain('run_command')
+    expect(readStorageNames).not.toContain('write_file')
+
+    deviceRpcCalls.length = 0
+    const blockedWrite = await callWith(tokens.access_token, { method: 'tools/call', params: { name: 'run_command', arguments: { command: 'id' } } })
+    expect(blockedWrite.result.isError).toBe(true)
+    expect(blockedWrite.result.content[0].text).toContain("requires 'write' scope")
+    expect(deviceRpcCalls).toEqual([])
+
+    // Storage-only token skips device connect completely and exposes only storage tools (even offline)
+    deviceConnects = 0
+    const listStorageOnly = await callWith(narrowed.access_token, { method: 'tools/list' })
+    const storageOnlyNames = listStorageOnly.result.tools.map((t: { name: string }) => t.name)
+    expect(deviceConnects).toBe(0)
+    expect(storageOnlyNames).toContain('list_routes')
+    expect(storageOnlyNames).not.toContain('get_device_state')
+    expect(storageOnlyNames).not.toContain('run_command')
+
+    const blockedRead = await callWith(narrowed.access_token, { method: 'tools/call', params: { name: 'get_device_state', arguments: {} } })
+    expect(blockedRead.result.isError).toBe(true)
+    expect(blockedRead.result.content[0].text).toContain("requires 'read' scope")
+    expect(deviceConnects).toBe(0)
+
+    // Offline device with storage-only token never falls back to exposing read/write tools
+    const offlineDeps = {
+      fetchImpl: onlineDeps.fetchImpl,
+      relayConnector: () => async () => {
+        throw new RelayConnectError('device_offline', 'Device is offline')
+      },
+    }
+    const listOfflineStorage = await callWith(narrowed.access_token, { method: 'tools/list' }, offlineDeps)
+    expect(listOfflineStorage.result.tools.map((t: { name: string }) => t.name)).not.toContain('get_device_state')
+    expect(listOfflineStorage.result.tools.map((t: { name: string }) => t.name)).not.toContain('run_command')
+
+    // Online device rejecting peer with 403 forbidden (storage-only/revoked) hides read/write even for unscoped manual token
+    const unscopedToken = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey })
+    const forbiddenDeps = {
+      fetchImpl: onlineDeps.fetchImpl,
+      relayConnector: () => async () => {
+        throw new RelayConnectError('forbidden', 'Access denied')
+      },
+    }
+    const listForbidden = await callWith(unscopedToken, { method: 'tools/list' }, forbiddenDeps)
+    const forbiddenNames = listForbidden.result.tools.map((t: { name: string }) => t.name)
+    expect(forbiddenNames).toContain('list_routes')
+    expect(forbiddenNames).not.toContain('get_device_state')
+    expect(forbiddenNames).not.toContain('run_command')
+  })
+
+  test('SSRF hardening blocks untrusted apiHost/storageHost overrides, private IPs, and bad presigned URLs while preserving registered self-hosted storage', async () => {
+    const { env } = testEnv()
+    const deviceSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const deviceId = deriveAgentIdentity(deviceSeed)
+    const agentSeed = toBase64Url(crypto.getRandomValues(new Uint8Array(64)))
+    const agentId = deriveAgentIdentity(agentSeed)
+
+    // 1. Forged apiHost mismatch returns 401 and never invokes relay
+    const forgedApiToken = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey, apiHost: 'https://evil.example' })
+    let relayDialed = false
+    const badApiRes = await mcpRequest(
+      new Request('https://api.asius.ai/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${forgedApiToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      }),
+      env,
+      {
+        relayConnector: () => async () => {
+          relayDialed = true
+          throw new Error('should not connect')
+        },
+      },
+    )
+    expect(badApiRes.status).toBe(401)
+    expect(relayDialed).toBe(false)
+
+    // Self-hosted API origin matching requestOrigin is accepted
+    const selfHostApiToken = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey, apiHost: 'https://api.selfhost.example' })
+    const goodApiRes = await mcpRequest(
+      new Request('https://api.selfhost.example/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${selfHostApiToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      }),
+      env,
+    )
+    expect(goodApiRes.status).toBe(200)
+
+    // 2. /oauth/complete rejects mismatched apiHost and private/non-https storageHost
+    const challenge = await pkceChallenge('c'.repeat(48))
+    const redirectUri = 'https://vertexaisearch.cloud.google.com/oauth-redirect'
+    const authRes = await worker.fetch(
+      new Request(
+        `https://api.asius.ai/oauth/authorize?response_type=code&client_id=test-client&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+      env,
+    )
+    const reqId = new URL(authRes.headers.get('location')!).searchParams.get('request')!
+    const badCompleteApi = await worker.fetch(
+      new Request('https://api.asius.ai/oauth/complete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ request: reqId, seed: agentSeed, device: deviceId.publicKey, apiHost: 'https://evil.example' }),
+      }),
+      env,
+    )
+    expect(badCompleteApi.status).toBe(400)
+    for (const badStorage of ['http://127.0.0.1:8081', 'https://169.254.169.254', 'https://10.0.0.1', 'https://metadata.google.internal']) {
+      const res = await worker.fetch(
+        new Request('https://api.asius.ai/oauth/complete', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ request: reqId, seed: agentSeed, device: deviceId.publicKey, storageHost: badStorage }),
+        }),
+        env,
+      )
+      expect(res.status).toBe(400)
+    }
+
+    // 3. TokenPayload itself rejects private/loopback storageHost
+    const rawPrivateToken =
+      'asius_mcp_v1.' +
+      toBase64Url(canonicalJSON({ v: 1, s: agentSeed, d: deviceId.publicKey, t: 'https://169.254.169.254' }))
+    expect(decodeAgentToken(rawPrivateToken)).toBeUndefined()
+
+    // 4. Untrusted storageHost for an unregistered/default device is rejected and never fetched
+    const untrustedStorageToken = encodeAgentToken({ seed: agentSeed, device: deviceId.publicKey, storageHost: 'https://attacker.example' })
+    let fetchCalled = false
+    const ssrfRes = await mcpRequest(
+      new Request('https://api.asius.ai/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${untrustedStorageToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_routes', arguments: {} } }),
+      }),
+      env,
+      {
+        fetchImpl: async () => {
+          fetchCalled = true
+          return new Response('should not reach', { status: 500 })
+        },
+      },
+    )
+    expect(ssrfRes.status).toBe(200)
+    const ssrfBody = (await ssrfRes.json()) as { result: { isError: boolean; content: { text: string }[] } }
+    expect(ssrfBody.result.isError).toBe(true)
+    expect(ssrfBody.result.content[0].text).toContain('Untrusted storageHost')
+    expect(fetchCalled).toBe(false)
+
+    // 5. Device with registered self-hosted storage works (with or without matching token storageHost) and rejects mismatches
+    await setDeviceStorage(env, deviceId.publicKey, 'https://storage.selfhost.example')
+    expect(await resolveStorageOrigin(deviceId.publicKey, env.REGISTRY)).toBe('https://storage.selfhost.example')
+    expect(await resolveStorageOrigin(deviceId.publicKey, env.REGISTRY, 'https://STORAGE.SELFHOST.EXAMPLE:443/')).toBe('https://storage.selfhost.example')
+    await expect(resolveStorageOrigin(deviceId.publicKey, env.REGISTRY, 'https://attacker.example')).rejects.toThrow('does not match')
+
+    // 6. Disabled storage in registry cannot be bypassed by a token storageHost override
+    const disabledDevice = deriveAgentIdentity(toBase64Url(crypto.getRandomValues(new Uint8Array(64)))).publicKey
+    await setDeviceStorage(env, disabledDevice, '')
+    await expect(resolveStorageOrigin(disabledDevice, env.REGISTRY, 'https://storage.asius.ai')).rejects.toThrow('Storage is disabled')
+
+    // 7. Private/internal host in registry storage pointer is refused before fetch
+    const privateDevice = deriveAgentIdentity(toBase64Url(crypto.getRandomValues(new Uint8Array(64)))).publicKey
+    await setDeviceStorage(env, privateDevice, 'https://10.0.0.1')
+    await expect(resolveStorageOrigin(privateDevice, env.REGISTRY)).rejects.toThrow('public https origin')
+
+    // 8. AgentStorageClient passes redirect:'error' and rejects unsafe presigned download URLs/methods
+    const seenRedirects: (RequestRedirect | undefined)[] = []
+    const client = new AgentStorageClient('https://storage.selfhost.example', deviceId.publicKey, agentId, async (input, init) => {
+      seenRedirects.push(init?.redirect)
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/downloads/presign')) {
+        return Response.json({ urls: [{ method: 'GET', url: 'https://169.254.169.254/latest/meta-data/', headers: {}, expiresAt: Date.now() + 60_000, path: 'recordings/r1/files/0/qlog' }] })
+      }
+      throw new Error(`unexpected fetch to ${String(input)}`)
+    })
+    await expect(client.downloadFile('r1', '0/qlog')).rejects.toThrow('Invalid presigned download URL')
+    expect(seenRedirects).toEqual(['error'])
+
+    await expect(
+      client.downloadFile('r1', '0/qlog', undefined, {
+        method: 'PUT',
+        url: 'https://storage.selfhost.example/blob/0/qlog',
+        headers: {},
+        expiresAt: Date.now() + 60_000,
+        path: 'recordings/r1/files/0/qlog',
+      }),
+    ).rejects.toThrow('Invalid presigned download URL')
   })
 })
 

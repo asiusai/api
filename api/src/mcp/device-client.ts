@@ -226,20 +226,31 @@ export type RelaySocket = {
 
 export type RelaySocketConnector = (device: string, identity: string) => Promise<RelaySocket>
 
+export class RelayConnectError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
 export function durableObjectRelayConnector(peers: DurableObjectNamespace, clientIp: string): RelaySocketConnector {
   return async (device, identity) => {
     const response = (await peers.get(peers.idFromName(device)).fetch('https://room/connect', {
       headers: { Upgrade: 'websocket', 'X-Room': device, 'X-Identity': identity, 'X-Client-Ip': clientIp },
     })) as unknown as Response & { webSocket?: CfWebSocket }
     if (response.status !== 101 || !response.webSocket) {
-      let message = 'Device is offline'
+      let code = response.status === 403 ? 'forbidden' : 'device_offline'
+      let message = response.status === 403 ? 'Access denied' : 'Device is offline'
       try {
-        const body = (await response.json()) as { error?: { message?: string } }
+        const body = (await response.json()) as { error?: { code?: string; message?: string } }
+        if (body.error?.code) code = body.error.code
         if (body.error?.message) message = body.error.message
       } catch {
         // Keep default.
       }
-      throw new Error(message)
+      throw new RelayConnectError(code, message)
     }
     const ws = response.webSocket
     ws.accept()
@@ -260,43 +271,6 @@ export function durableObjectRelayConnector(peers: DurableObjectNamespace, clien
       onClose: (handler) => {
         ws.addEventListener('close', (event: { reason?: string }) => handler(event.reason))
         ws.addEventListener('error', () => handler('Relay socket error'))
-      },
-    }
-  }
-}
-
-export function externalRelayConnector(apiOrigin: string): RelaySocketConnector {
-  return async (device, identity) => {
-    const wsOrigin = apiOrigin.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:').replace(/\/$/, '')
-    const ws = new WebSocket(`${wsOrigin}/v1/devices/${device}/relay/${identity}`)
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Device relay connection timed out')), 10_000)
-      ws.addEventListener('open', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      ws.addEventListener('error', () => {
-        clearTimeout(timer)
-        reject(new Error('Could not reach device relay (device may be offline or key not authorized)'))
-      })
-    })
-    return {
-      send: (data) => ws.send(data),
-      close: (code, reason) => {
-        try {
-          ws.close(code ?? 1000, reason)
-        } catch {
-          // Already closed.
-        }
-      },
-      onMessage: (handler) => {
-        ws.addEventListener('message', (event) => {
-          if (typeof event.data === 'string') handler(event.data)
-        })
-      },
-      onClose: (handler) => {
-        ws.addEventListener('close', (event) => handler(event.reason))
-        ws.addEventListener('error', () => handler('Relay socket closed'))
       },
     }
   }

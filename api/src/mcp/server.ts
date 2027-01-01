@@ -2,7 +2,7 @@ import type { DurableObjectNamespace } from '@cloudflare/workers-types'
 import { z } from 'zod'
 import { readLimitedBody } from '../body.ts'
 import type { RateLimiter } from '../ip-limit.ts'
-import { AgentDeviceClient, DeviceRpcError, durableObjectRelayConnector, externalRelayConnector, type RelaySocketConnector } from './device-client.ts'
+import { AgentDeviceClient, DeviceRpcError, durableObjectRelayConnector, RelayConnectError, type RelaySocketConnector } from './device-client.ts'
 import { mcpLandingPage } from './landing.ts'
 import { AgentStorageClient, resolveStorageOrigin, type FetchLike } from './storage-client.ts'
 import { decodeAgentToken, deriveAgentIdentity, wipeAgentIdentity, type AgentIdentity, type AgentTokenPayload } from './token.ts'
@@ -915,23 +915,41 @@ const TOOLS: ToolDefinition[] = [
 
 const TOOLS_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]))
 
+function tokenScopes(payload: AgentTokenPayload): Set<ToolRequirement> | undefined {
+  return payload.scopes ? new Set<ToolRequirement>(payload.scopes) : undefined
+}
+
 async function allowedRequirements(ctx: ToolContext): Promise<Set<ToolRequirement>> {
+  const scopes = tokenScopes(ctx.payload)
+  const permits = (req: ToolRequirement) => !scopes || scopes.has(req)
   const allowed = new Set<ToolRequirement>()
-  // Probe device capabilities if online (short timeout so offline devices stay snappy).
-  const caps = await ctx
-    .withDevice((d) => d.call<{ permissions?: { storage?: boolean; read?: boolean; write?: boolean } }>('getCapabilities', undefined, 4000))
-    .catch(() => null)
-  if (caps?.permissions) {
-    if (caps.permissions.storage) allowed.add('storage')
-    if (caps.permissions.read) allowed.add('read')
-    if (caps.permissions.write) allowed.add('write')
-    return allowed
+
+  let deviceForbidden = false
+  if (permits('read') || permits('write')) {
+    // Probe device capabilities if online (short timeout so offline devices stay snappy).
+    const caps = await ctx
+      .withDevice((d) => d.call<{ permissions?: { storage?: boolean; read?: boolean; write?: boolean } }>('getCapabilities', undefined, 4000))
+      .catch((error) => {
+        if (error instanceof RelayConnectError && error.code === 'forbidden') deviceForbidden = true
+        return null
+      })
+    if (caps?.permissions) {
+      if (caps.permissions.storage && permits('storage')) allowed.add('storage')
+      if (caps.permissions.read && permits('read')) allowed.add('read')
+      if (caps.permissions.write && permits('write')) allowed.add('write')
+      return allowed
+    }
   }
-  // Device is offline or storage-only: check storage access directly, and still expose read/write tools if storage is unknown so agents know what exists.
-  const hasStorage = await ctx.withStorage((s) => s.hasStorageAccess()).catch(() => false)
-  if (hasStorage) allowed.add('storage')
-  allowed.add('read')
-  allowed.add('write')
+
+  // Device is offline, storage-only, or token is storage-scoped: check storage access directly.
+  if (permits('storage')) {
+    const hasStorage = await ctx.withStorage((s) => s.hasStorageAccess()).catch(() => false)
+    if (hasStorage) allowed.add('storage')
+  }
+  if (!deviceForbidden) {
+    if (permits('read')) allowed.add('read')
+    if (permits('write')) allowed.add('write')
+  }
   return allowed
 }
 
@@ -987,6 +1005,13 @@ async function handleJsonRpcMessage(msg: unknown, ctx: ToolContext): Promise<Rec
     const name = typeof params.name === 'string' ? params.name : ''
     const tool = TOOLS_BY_NAME.get(name)
     if (!tool) return jsonRpcError(id, -32602, `Unknown tool: ${name}`)
+    const scopes = tokenScopes(ctx.payload)
+    if (scopes && !scopes.has(tool.requirement)) {
+      return jsonRpcResult(id, {
+        content: [{ type: 'text', text: `Insufficient token scope: '${name}' requires '${tool.requirement}' scope` }],
+        isError: true,
+      })
+    }
     if (params.arguments !== undefined && (!params.arguments || typeof params.arguments !== 'object' || Array.isArray(params.arguments))) {
       return jsonRpcResult(id, { content: [{ type: 'text', text: 'Invalid arguments: expected a JSON object' }], isError: true })
     }
@@ -1070,11 +1095,10 @@ export async function mcpRequest(request: Request, env: McpEnv, deps: McpDepende
     return derivedIdentity
   }
   const requestOrigin = originOf(request)
-  const connector = deps.relayConnector
-    ? deps.relayConnector(payload, clientIp)
-    : payload.apiHost && payload.apiHost !== requestOrigin
-      ? externalRelayConnector(payload.apiHost)
-      : durableObjectRelayConnector(env.PEERS, clientIp)
+  if (payload.apiHost && payload.apiHost !== requestOrigin) {
+    return unauthorized(request, 'Token apiHost does not match this server')
+  }
+  const connector = deps.relayConnector ? deps.relayConnector(payload, clientIp) : durableObjectRelayConnector(env.PEERS, clientIp)
 
   const ctx: ToolContext = {
     payload,

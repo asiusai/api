@@ -5,7 +5,8 @@ import { ROOT_BYTES } from '../../../auth/pqc.ts'
 import { Address } from '../../../schema/address.ts'
 import { readLimitedBody } from '../body.ts'
 import type { RateLimiter } from '../ip-limit.ts'
-import { decodeRefreshToken, encodeAgentToken, encodeRefreshToken } from './token.ts'
+import { isLoopbackHost, isPrivateOrBlockedHost, PublicHttpsOrigin, SafeOrigin } from './origin.ts'
+import { AGENT_SCOPES, type AgentScope, decodeRefreshToken, encodeAgentToken, encodeRefreshToken } from './token.ts'
 
 export type OAuthEnv = {
   OAUTH: DurableObjectNamespace
@@ -127,19 +128,23 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
+function parseRequestedScopes(raw: string | null): AgentScope[] | undefined {
+  const trimmed = raw?.trim() ?? ''
+  if (!trimmed) return [...AGENT_SCOPES]
+  if (trimmed.length > 256) return undefined
+  const requested = new Set(trimmed.split(/\s+/))
+  const granted = AGENT_SCOPES.filter((scope) => requested.has(scope))
+  return granted.length ? granted : undefined
 }
 
-function isPrivateOrBlockedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase()
-  if (isLoopbackHost(lower) || lower.endsWith('.local') || lower.endsWith('.internal')) return true
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(lower)) {
-    const [a, b] = lower.split('.').map(Number)
-    if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return true
-  }
-  if (lower.includes(':')) return true
-  return false
+function parseStrictScopes(raw: string): AgentScope[] | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 256) return undefined
+  const parts = trimmed.split(/\s+/)
+  const allowed = new Set<string>(AGENT_SCOPES)
+  if (parts.some((part) => !allowed.has(part))) return undefined
+  const requested = new Set(parts)
+  return AGENT_SCOPES.filter((scope) => requested.has(scope))
 }
 
 function isValidRedirectUri(raw: string): boolean {
@@ -394,10 +399,11 @@ export async function handleAuthorize(request: Request, env: OAuthEnv): Promise<
   const codeChallengeMethod = url.searchParams.get('code_challenge_method') ?? ''
   const state = url.searchParams.get('state') ?? undefined
   const resource = url.searchParams.get('resource') ?? undefined
-  const scope = (url.searchParams.get('scope') ?? 'storage read write').trim() || 'storage read write'
+  const scopes = parseRequestedScopes(url.searchParams.get('scope'))
 
   if (responseType !== 'code') return oauthError(400, 'unsupported_response_type', 'Only response_type=code is supported')
   if (!clientId || clientId.length > 512) return oauthError(400, 'invalid_request', 'Missing or invalid client_id')
+  if (!scopes) return oauthError(400, 'invalid_scope', 'Supported scopes are: storage, read, write')
   if (!codeChallenge || codeChallenge.length < 43 || codeChallenge.length > 128 || codeChallengeMethod !== 'S256') {
     return oauthError(400, 'invalid_request', 'PKCE with code_challenge_method=S256 is required')
   }
@@ -413,7 +419,7 @@ export async function handleAuthorize(request: Request, env: OAuthEnv): Promise<
     state,
     codeChallenge,
     resource,
-    scope,
+    scope: scopes.join(' '),
     createdAt: now,
     expiresAt: now + AUTH_REQUEST_TTL_MS,
   }
@@ -453,8 +459,8 @@ const CompleteBody = z
     request: z.string().regex(/^[a-f0-9]{48}$/),
     seed: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
     device: Address,
-    storageHost: z.string().max(256).optional(),
-    apiHost: z.string().max(256).optional(),
+    storageHost: PublicHttpsOrigin.optional(),
+    apiHost: SafeOrigin.optional(),
   })
   .strict()
 
@@ -473,6 +479,9 @@ export async function handleComplete(request: Request, env: OAuthEnv): Promise<R
   const parsed = CompleteBody.safeParse(json)
   if (!parsed.success) return oauthError(400, 'invalid_request', 'Invalid authorization completion payload')
   if (fromBase64Url(parsed.data.seed).length !== ROOT_BYTES) return oauthError(400, 'invalid_request', 'Invalid agent seed')
+  if (parsed.data.apiHost && parsed.data.apiHost !== originOf(request)) {
+    return oauthError(400, 'invalid_request', 'apiHost must match this server')
+  }
 
   const pending = await storeGet<PendingAuthRequest>(env, `req:${parsed.data.request}`, 'req')
   if (!pending || pending.completed) return oauthError(404, 'invalid_request', 'Authorization request expired or already completed')
@@ -560,12 +569,14 @@ export async function handleToken(request: Request, env: OAuthEnv): Promise<Resp
     const expectedChallenge = await sha256Base64Url(verifier)
     if (!timingSafeEqual(expectedChallenge, record.codeChallenge)) return oauthError(400, 'invalid_grant', 'Invalid PKCE code_verifier')
 
+    const scopes = parseStrictScopes(record.scope) ?? [...AGENT_SCOPES]
     const tokenInput = {
       seed: record.seed,
       device: record.device,
       apiHost: record.apiHost,
       storageHost: record.storageHost,
       clientId: record.clientId,
+      scopes,
     }
     return Response.json(
       {
@@ -573,7 +584,7 @@ export async function handleToken(request: Request, env: OAuthEnv): Promise<Resp
         token_type: 'Bearer',
         expires_in: ACCESS_TOKEN_TTL_SECONDS,
         refresh_token: encodeRefreshToken(tokenInput),
-        scope: record.scope,
+        scope: scopes.join(' '),
       },
       { headers: { 'cache-control': 'no-store' } },
     )
@@ -586,12 +597,22 @@ export async function handleToken(request: Request, env: OAuthEnv): Promise<Resp
     if (params.client_id && decoded.clientId && params.client_id !== decoded.clientId) {
       return oauthError(400, 'invalid_grant', 'client_id mismatch')
     }
+    const grantedScopes = decoded.scopes ?? [...AGENT_SCOPES]
+    let nextScopes = grantedScopes
+    if (params.scope !== undefined && params.scope.trim() !== '') {
+      const requested = parseStrictScopes(params.scope)
+      if (!requested || requested.some((scope) => !grantedScopes.includes(scope))) {
+        return oauthError(400, 'invalid_scope', 'Requested scope exceeds original grant')
+      }
+      nextScopes = requested
+    }
     return Response.json(
       {
-        access_token: encodeAgentToken(decoded),
+        access_token: encodeAgentToken({ ...decoded, scopes: nextScopes }),
         token_type: 'Bearer',
         expires_in: ACCESS_TOKEN_TTL_SECONDS,
-        refresh_token: encodeRefreshToken(decoded),
+        refresh_token: encodeRefreshToken({ ...decoded, scopes: grantedScopes }),
+        scope: nextScopes.join(' '),
       },
       { headers: { 'cache-control': 'no-store' } },
     )

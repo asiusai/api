@@ -3,22 +3,19 @@ import { fromBase64Url, toBase64Url } from '../../../auth/crypto.ts'
 import { identityFromPublic, ml_dsa65, recordingKeyFromRoot, ROOT_BYTES, signingKeyFromRoot } from '../../../auth/pqc.ts'
 import { Address } from '../../../schema/address.ts'
 import { canonicalJSON } from '../../../schema/request-proof.ts'
+import { PublicHttpsOrigin, SafeOrigin } from './origin.ts'
 
 export const ACCESS_TOKEN_PREFIX = 'asius_mcp_v1.'
 export const REFRESH_TOKEN_PREFIX = 'asius_mcpr_v1.'
+export const AGENT_SCOPES = ['storage', 'read', 'write'] as const
+export type AgentScope = (typeof AGENT_SCOPES)[number]
 
-const SafeOrigin = z
-  .string()
-  .max(256)
-  .refine((value) => {
-    try {
-      const url = new URL(value)
-      return (url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) && !url.username && !url.password && (url.pathname === '/' || url.pathname === '') && !url.search && !url.hash
-    } catch {
-      return false
-    }
-  }, 'Invalid origin')
-  .transform((value) => value.replace(/\/$/, ''))
+const AgentScopeSchema = z.enum(AGENT_SCOPES)
+const TokenScopes = z
+  .array(AgentScopeSchema)
+  .min(1)
+  .max(AGENT_SCOPES.length)
+  .refine((items) => new Set(items).size === items.length, 'Duplicate scope')
 
 const TokenPayload = z
   .object({
@@ -26,8 +23,9 @@ const TokenPayload = z
     s: z.string().regex(/^[A-Za-z0-9_-]{86}$/),
     d: Address,
     a: SafeOrigin.optional(),
-    t: SafeOrigin.optional(),
+    t: PublicHttpsOrigin.optional(),
     c: z.string().min(1).max(512).optional(),
+    sc: TokenScopes.optional(),
   })
   .strict()
 
@@ -37,6 +35,7 @@ export type AgentTokenPayload = {
   apiHost?: string
   storageHost?: string
   clientId?: string
+  scopes?: AgentScope[]
 }
 
 export type AgentIdentity = {
@@ -47,9 +46,18 @@ export type AgentIdentity = {
   storageKey: Uint8Array
 }
 
+function normalizeScopes(scopes: readonly AgentScope[] | undefined): AgentScope[] | undefined {
+  if (scopes === undefined) return undefined
+  const set = new Set(scopes)
+  const normalized = AGENT_SCOPES.filter((scope) => set.has(scope))
+  if (!normalized.length) throw new Error('Agent scopes must not be empty')
+  return normalized
+}
+
 function encodeWithPrefix(prefix: string, input: AgentTokenPayload): string {
   const seedBytes = fromBase64Url(input.seed)
   if (seedBytes.length !== ROOT_BYTES) throw new Error('Agent seed must be 64 bytes')
+  const scopes = normalizeScopes(input.scopes)
   const payload = TokenPayload.parse({
     v: 1,
     s: input.seed,
@@ -57,6 +65,7 @@ function encodeWithPrefix(prefix: string, input: AgentTokenPayload): string {
     ...(input.apiHost ? { a: input.apiHost } : {}),
     ...(input.storageHost ? { t: input.storageHost } : {}),
     ...(input.clientId ? { c: input.clientId } : {}),
+    ...(scopes ? { sc: scopes } : {}),
   })
   return prefix + toBase64Url(canonicalJSON(payload))
 }
@@ -69,12 +78,14 @@ function decodeWithPrefix(prefix: string, token: string): AgentTokenPayload | un
     if (!parsed.success) return undefined
     const seedBytes = fromBase64Url(parsed.data.s)
     if (seedBytes.length !== ROOT_BYTES) return undefined
+    const scopes = parsed.data.sc ? AGENT_SCOPES.filter((scope) => parsed.data.sc!.includes(scope)) : undefined
     return {
       seed: parsed.data.s,
       device: parsed.data.d,
       ...(parsed.data.a ? { apiHost: parsed.data.a } : {}),
       ...(parsed.data.t ? { storageHost: parsed.data.t } : {}),
       ...(parsed.data.c ? { clientId: parsed.data.c } : {}),
+      ...(scopes ? { scopes } : {}),
     }
   } catch {
     return undefined

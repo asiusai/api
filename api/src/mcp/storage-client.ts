@@ -17,6 +17,7 @@ import {
 } from '../../../schema/storage.ts'
 import { canonicalJSON, decodeEncryptedObject, sha256Base64Url, verifyParsedAccessDocument } from '../../../storage/src/crypto.ts'
 import type { DurableObjectNamespace } from '@cloudflare/workers-types'
+import { isPublicHttpsOrigin, isPublicHttpsUrl } from './origin.ts'
 import { signAgentMessage, type AgentIdentity } from './token.ts'
 
 const DEFAULT_STORAGE_ORIGIN = 'https://storage.asius.ai'
@@ -92,18 +93,36 @@ async function decryptObject(bytes: Uint8Array, expectedOwner: string, expectedP
 }
 
 export async function resolveStorageOrigin(device: string, registry: DurableObjectNamespace | undefined, override?: string): Promise<string> {
-  if (override) return override.replace(/\/$/, '')
+  if (override !== undefined && !isPublicHttpsOrigin(override)) {
+    throw new Error('Invalid storageHost: must be a public https origin')
+  }
+  const overrideOrigin = override !== undefined ? new URL(override).origin : undefined
   if (registry) {
+    let response: Response
     try {
-      const response = (await registryFetch(registry, 'storage', device)) as unknown as Response
-      if (response.ok) {
-        const body = (await response.json()) as { storage?: string }
-        if (body.storage) return body.storage.replace(/\/$/, '')
-        if (body.storage === '') throw new Error('Storage is disabled for this device')
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('Storage is disabled')) throw error
+      response = (await registryFetch(registry, 'storage', device)) as unknown as Response
+    } catch {
+      throw new Error('Device storage registry unavailable')
     }
+    if (response.ok) {
+      const body = (await response.json()) as { storage?: string }
+      if (body.storage === '') throw new Error('Storage is disabled for this device')
+      if (body.storage) {
+        if (!isPublicHttpsOrigin(body.storage)) {
+          throw new Error('Device storage server must be a public https origin')
+        }
+        const registered = new URL(body.storage).origin
+        if (overrideOrigin && overrideOrigin !== registered) {
+          throw new Error('Token storageHost does not match the device storage server')
+        }
+        return registered
+      }
+    } else if (response.status !== 404) {
+      throw new Error('Device storage registry unavailable')
+    }
+  }
+  if (overrideOrigin && overrideOrigin !== DEFAULT_STORAGE_ORIGIN) {
+    throw new Error('Untrusted storageHost: publish the storage origin from the device first')
   }
   return DEFAULT_STORAGE_ORIGIN
 }
@@ -117,7 +136,9 @@ export class AgentStorageClient {
     readonly owner: string,
     private readonly identity: AgentIdentity,
     private readonly fetchImpl: FetchLike = (input, init) => fetch(input, init),
-  ) {}
+  ) {
+    if (!isPublicHttpsOrigin(baseUrl)) throw new Error('Invalid storage server origin')
+  }
 
   private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
     const encoded = body === undefined ? '' : JSON.stringify(body)
@@ -136,6 +157,7 @@ export class AgentStorageClient {
         authorization,
         ...(encoded ? { 'content-type': 'application/json' } : {}),
       },
+      redirect: 'error',
       ...(encoded ? { body: encoded } : {}),
     })
     if (!response.ok) {
@@ -278,8 +300,9 @@ export class AgentStorageClient {
     const objectPath = `recordings/${recordingId}/files/${file}`
     const entry = presigned ?? (await this.presignFiles(recordingId, [file])).get(objectPath)
     if (!entry) throw new Error(`File not found: ${file}`)
+    if (entry.method !== 'GET' || !isPublicHttpsUrl(entry.url)) throw new Error(`Invalid presigned download URL for ${file}`)
     const doFetch = this.fetchImpl
-    const response = await doFetch(entry.url, { method: entry.method, headers: entry.headers })
+    const response = await doFetch(entry.url, { method: entry.method, headers: entry.headers, redirect: 'error' })
     if (!response.ok) throw new Error(`Failed to download ${file} (${response.status})`)
     const bytes = new Uint8Array(await response.arrayBuffer())
     if (expected?.checksumSha256 && (await sha256Base64Url(bytes)) !== expected.checksumSha256) {

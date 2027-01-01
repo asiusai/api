@@ -10,6 +10,13 @@ import { checkDailyQuota } from '../quota.ts'
 const CLOUDFLARE_TURN_ORIGIN = 'https://rtc.live.cloudflare.com'
 const SECRET_CACHE_TTL_MS = 5 * 60_000
 let cachedTurnKey: { keyId: string; value: string; expiresAt: number } | undefined
+let cachedTurnCookie: { keyId: string; value: string } | undefined
+
+function cookieHeader(setCookie: string | null): string | undefined {
+  if (!setCookie) return undefined
+  const pair = setCookie.split(';', 1)[0]?.trim()
+  return pair || undefined
+}
 
 async function getTurnKey(keyId: string, secret: Env['CLOUDFLARE_TURN_KEY'], now: number): Promise<string> {
   if (cachedTurnKey && cachedTurnKey.keyId === keyId && cachedTurnKey.expiresAt > now) return cachedTurnKey.value
@@ -47,19 +54,32 @@ export async function turnRequest(request: Request, dependencies: TurnDependenci
     getTurnKey(dependencies.CLOUDFLARE_TURN_KEY_ID, dependencies.CLOUDFLARE_TURN_KEY, now()),
   ])
   if (dailyLimited) return dailyLimited
-  try {
-    const upstream = await (dependencies.fetch ?? fetch)(`${CLOUDFLARE_TURN_ORIGIN}/v1/turn/keys/${encodeURIComponent(dependencies.CLOUDFLARE_TURN_KEY_ID)}/credentials/generate-ice-servers`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${turnKey}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ ttl }),
-      redirect: 'manual',
-      signal: AbortSignal.timeout(5000),
-    })
-    if (!upstream.ok) return errorResponse('upstream_failed', 'TURN credentials unavailable')
-    const iceServers = IceServer.array().min(1).safeParse(((await upstream.json()) as { iceServers?: unknown }).iceServers)
-    if (!iceServers.success) return errorResponse('upstream_failed', 'Invalid TURN credentials response')
-    return Response.json(TurnCredentials.parse({ iceServers: iceServers.data, expiresAt: now() + ttl * 1000 }), { headers: { 'cache-control': 'no-store' } })
-  } catch {
-    return errorResponse('upstream_failed', 'TURN credentials unavailable')
+  const upstreamFetch = dependencies.fetch ?? fetch
+  const upstreamUrl = `${CLOUDFLARE_TURN_ORIGIN}/v1/turn/keys/${encodeURIComponent(dependencies.CLOUDFLARE_TURN_KEY_ID)}/credentials/generate-ice-servers`
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const headers: Record<string, string> = { authorization: `Bearer ${turnKey}`, 'content-type': 'application/json' }
+      if (cachedTurnCookie?.keyId === dependencies.CLOUDFLARE_TURN_KEY_ID) headers.cookie = cachedTurnCookie.value
+      const upstream = await upstreamFetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ttl }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(4500),
+      })
+      if (!upstream.ok) {
+        if (attempt === 0 && (upstream.status >= 500 || upstream.status === 429)) continue
+        return errorResponse('upstream_failed', 'TURN credentials unavailable')
+      }
+      const nextCookie = cookieHeader(upstream.headers.get('set-cookie'))
+      if (nextCookie) cachedTurnCookie = { keyId: dependencies.CLOUDFLARE_TURN_KEY_ID, value: nextCookie }
+      const iceServers = IceServer.array().min(1).safeParse(((await upstream.json()) as { iceServers?: unknown }).iceServers)
+      if (!iceServers.success) return errorResponse('upstream_failed', 'Invalid TURN credentials response')
+      return Response.json(TurnCredentials.parse({ iceServers: iceServers.data, expiresAt: now() + ttl * 1000 }), { headers: { 'cache-control': 'no-store' } })
+    } catch {
+      if (attempt === 0) continue
+      return errorResponse('upstream_failed', 'TURN credentials unavailable')
+    }
   }
+  return errorResponse('upstream_failed', 'TURN credentials unavailable')
 }
